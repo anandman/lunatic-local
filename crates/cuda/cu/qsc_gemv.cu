@@ -407,6 +407,7 @@ LF_DEV void qsc_gemv_dp4a_impl(const QscLinearArgs& a) {
                 float sum = lf_warp_sum(acc[m]);
                 if (glane == 0) qsc_write_out_elem(a.out, (int64_t)m * a.n + row, row, sum, a.mode, a.softcap, a.unpadded_n);
             }
+            lf_pdl_launch();
             return;
         }
     }

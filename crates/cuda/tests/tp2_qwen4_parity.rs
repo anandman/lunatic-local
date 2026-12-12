@@ -486,6 +486,26 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
     let (after_early, _) = eng_tp2_gpu.chat_stream(&prompt, 6, None, &mut |_| true)?;
     assert_eq!(&after_early[..6], &p2_plain[..6]);
 
+    // 5. Multi-chunk prefill (`prompt = 52` tokens across `chunk = 16` -> 4 chunks!) + `n_draft = 2` MTP
+    //    vs single-chunk (`chunk = 64`): directly tests pinned-DMA staging synchronization (`ev_stage_dma` / `ev_mtp_dma`)!
+    let long_prompt: Vec<u32> = (0..52).map(|i| ((i * 11 + 3) % 90 + 2) as u32).collect();
+    let mut eng_single = CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 64, 2, Some(&shard2), PleModePref::CpuPread, 1, Some("0"))?;
+    let mut eng_multi = CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 16, 2, Some(&shard2), PleModePref::CpuPread, 1, Some("0"))?;
+    let (l_single, _) = eng_single.eval_logits(&long_prompt)?;
+    for rep in 0..3 {
+        eng_multi.reset()?;
+        let (l_multi, _) = eng_multi.eval_logits(&long_prompt)?;
+        check_cos(&format!("multi-chunk eval_logits rep={rep}"), &l_single, &l_multi);
+    }
+    eng_single.reset()?;
+    let (tok_single, _) = eng_single.generate_stream(&long_prompt, 12, None, &mut |_| true)?;
+    for rep in 0..3 {
+        eng_multi.reset()?;
+        let (tok_multi, st_m) = eng_multi.generate_stream(&long_prompt, 12, None, &mut |_| true)?;
+        assert_eq!(tok_multi, tok_single, "multi-chunk MTP mismatch vs single-chunk at rep={rep}");
+        assert!(st_m.drafted > 0);
+    }
+
     Ok(())
 }
 

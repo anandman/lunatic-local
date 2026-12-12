@@ -1488,3 +1488,26 @@ fn qwen4_hc_splitk_merged_swiglu_kv_and_multi_cta_combine_parity() -> Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn qwen4_pageable_stage_guarantees_8byte_alignment_and_pdl_pairing() {
+    let mut stage = cuda::qwen4::PinnedStage::pageable(20);
+    assert_eq!(stage.as_ptr() as usize % 8, 0, "pageable staging buffer must be 8-byte aligned");
+    let words: &mut [i32] = bytemuck::cast_slice_mut(&mut stage.as_mut_slice()[..20]);
+    words.copy_from_slice(&[1, 2, 3, 4, 5]);
+    assert_eq!(words, &[1, 2, 3, 4, 5]);
+
+    // Verify `sm_120a` cubins have PDL `griddepcontrol` wait+launch pairing in `q4_qsa_attn_splitk_part` & `qsc_gemv_dp4a`
+    let q4_src = include_str!("../cu/qwen4_ops.cu");
+    let sp_idx = q4_src.find("LF_KERNEL(q4_qsa_attn_splitk_part").unwrap();
+    let sp_end = q4_src[sp_idx..].find("// Warp-coalesced 256-dim").unwrap();
+    let sp_body = &q4_src[sp_idx..sp_idx + sp_end];
+    assert!(sp_body.contains("lf_pdl_wait();"), "q4_qsa_attn_splitk_part missing lf_pdl_wait()");
+    assert!(sp_body.matches("lf_pdl_launch();").count() >= 2, "q4_qsa_attn_splitk_part missing lf_pdl_launch()");
+
+    let gemv_src = include_str!("../cu/qsc_gemv.cu");
+    let dp_idx = gemv_src.find("void qsc_gemv_dp4a_impl").unwrap();
+    let dp_end = gemv_src[dp_idx..].find("void qsc_gemv_q8_m4").unwrap();
+    let dp_body = &gemv_src[dp_idx..dp_idx + dp_end];
+    assert!(dp_body.matches("lf_pdl_launch();").count() >= 4, "qsc_gemv_dp4a_impl missing lf_pdl_launch() on scalar early return");
+}

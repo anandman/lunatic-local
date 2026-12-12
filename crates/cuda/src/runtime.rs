@@ -981,6 +981,11 @@ impl Event {
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(unsafe { sys::cuStreamWaitEvent(stream.raw(), self.raw, 0) }, "cuStreamWaitEvent")
     }
+
+    pub fn synchronize(&self) -> Result<()> {
+        let _g = CtxGuard::push(self.ctx.raw())?;
+        check(unsafe { sys::cuEventSynchronize(self.raw) }, "cuEventSynchronize")
+    }
 }
 
 impl Drop for Event {

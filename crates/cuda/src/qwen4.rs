@@ -1534,34 +1534,40 @@ impl Qwen4Weights {
 
 // ======================= Scratch, State & Prefix Cache =======================
 
-/// Page-locked host staging buffer with automatic pageable `Vec` fallback if `RLIMIT_MEMLOCK` denies pinning.
-enum PinnedStage {
+/// Page-locked host staging buffer with automatic 8-byte-aligned pageable `Vec<u64>` fallback
+/// if `RLIMIT_MEMLOCK` denies pinning (guarantees alignment for `bytemuck::cast_slice_mut::<u8, i32/u16>`).
+pub enum PinnedStage {
     Pinned(HostMappedBuffer),
-    Pageable(Vec<u8>),
+    Pageable(Vec<u64>, usize),
 }
 
 impl PinnedStage {
-    fn alloc(ctx: &Context, bytes: usize) -> Self {
+    pub fn alloc(ctx: &Context, bytes: usize) -> Self {
         let len = bytes.max(16);
         match HostMappedBuffer::alloc_zeroed(ctx, len) {
             Ok(hb) => Self::Pinned(hb),
-            Err(_) => Self::Pageable(vec![0u8; len]),
+            Err(_) => Self::pageable(len),
         }
     }
 
+    pub fn pageable(bytes: usize) -> Self {
+        let len = bytes.max(16);
+        Self::Pageable(vec![0u64; len.div_ceil(8)], len)
+    }
+
     #[inline]
-    fn as_ptr(&self) -> *const u8 {
+    pub fn as_ptr(&self) -> *const u8 {
         match self {
             Self::Pinned(hb) => hb.host_ptr() as *const u8,
-            Self::Pageable(v) => v.as_ptr(),
+            Self::Pageable(v, _) => v.as_ptr() as *const u8,
         }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
         match self {
             Self::Pinned(hb) => hb.host_slice_mut(),
-            Self::Pageable(v) => v.as_mut_slice(),
+            Self::Pageable(v, len) => &mut bytemuck::cast_slice_mut::<u64, u8>(v.as_mut_slice())[..*len],
         }
     }
 }
@@ -1819,6 +1825,10 @@ pub struct Qwen4Cuda {
     stream_aux: Stream,
     ev_fork: Event,
     ev_join: Event,
+    ev_stage_dma: Event,
+    ev_mtp_dma: Event,
+    stage_dma_pending: bool,
+    mtp_dma_pending: bool,
     pub kernels: Kernels,
     pub full_cfg: Qwen4CudaConfig,
     pub local_cfg: Qwen4CudaConfig,
@@ -2181,6 +2191,8 @@ impl Qwen4Cuda {
         let stream_aux = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
         let ev_join = Event::new_disable_timing(&ctx)?;
+        let ev_stage_dma = Event::new_disable_timing(&ctx)?;
+        let ev_mtp_dma = Event::new_disable_timing(&ctx)?;
 
         let mut this = Self {
             dev,
@@ -2190,6 +2202,10 @@ impl Qwen4Cuda {
             stream_aux,
             ev_fork,
             ev_join,
+            ev_stage_dma,
+            ev_mtp_dma,
+            stage_dma_pending: false,
+            mtp_dma_pending: false,
             kernels,
             full_cfg,
             local_cfg,
@@ -2280,6 +2296,8 @@ impl Qwen4Cuda {
         self.d_ple_conv.zero_async(&self.stream)?;
         self.scratch.d_mtp_h_in.zero_async(&self.stream)?;
         self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         self.live_slot = 0;
         self.tok_hist.clear();
         self.gpu_kv_tokens.clear();
@@ -2371,6 +2389,8 @@ impl Qwen4Cuda {
             )?;
         }
         self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         let ps = &mut self.prefix_slots[slot_idx];
         ps.tokens.clear();
         ps.tokens.extend_from_slice(&self.tok_hist);
@@ -2432,6 +2452,8 @@ impl Qwen4Cuda {
             )?;
         }
         self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         self.live_slot = 0;
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
@@ -3552,6 +3574,12 @@ impl Qwen4Cuda {
 
     fn stage_trunk_inputs(&mut self, tokens: &[u32], pos0: usize, ring_commit: bool) -> Result<()> {
         let m = tokens.len();
+        // Wait for any prior async pinned DMA from `h_*` to finish before mutating staging buffers!
+        // (Cleared after `stream.synchronize()`, so single-token decode incurs zero extra sync.)
+        if self.stage_dma_pending {
+            self.ev_stage_dma.synchronize()?;
+            self.stage_dma_pending = false;
+        }
         {
             let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_tokens.as_mut_slice()[..m * 4]);
             for (o, &t) in dst.iter_mut().zip(tokens) {
@@ -3640,6 +3668,8 @@ impl Qwen4Cuda {
                 }
             }
         }
+        self.ev_stage_dma.record(&self.stream)?;
+        self.stage_dma_pending = true;
         Ok(())
     }
 
@@ -3674,6 +3704,8 @@ impl Qwen4Cuda {
         }
 
         self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         let mut id_bytes = [0u8; 4];
         self.scratch.d_argmax.read(0, &mut id_bytes)?;
         if self.tok_hist.len() <= pos {
@@ -3738,6 +3770,8 @@ impl Qwen4Cuda {
         }
 
         self.stream.synchronize()?;
+        self.stage_dma_pending = false;
+        self.mtp_dma_pending = false;
         let mut ids_i32 = vec![0i32; m];
         self.scratch.d_argmax.read(0, bytemuck::cast_slice_mut(&mut ids_i32))?;
         Ok(ids_i32.into_iter().map(|x| x as u32).collect())
@@ -3766,6 +3800,10 @@ impl Qwen4Cuda {
 
     fn run_mtp_step(&mut self, tok: u32, pos: usize, kv_only: bool) -> Result<u32> {
         self.ctx.bind()?;
+        if self.mtp_dma_pending {
+            self.ev_mtp_dma.synchronize()?;
+            self.mtp_dma_pending = false;
+        }
         let tok_i32 = tok as i32;
         let frame = [pos as u32, 0u32, 1u32, 0u32];
         {
@@ -3777,6 +3815,8 @@ impl Qwen4Cuda {
                 self.scratch.d_mtp_frame.write_from_ptr_async(0, self.scratch.h_mtp_stage.as_ptr().add(16), 16, &self.stream)?;
             }
         }
+        self.ev_mtp_dma.record(&self.stream)?;
+        self.mtp_dma_pending = true;
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
         if kv_only {
@@ -3807,6 +3847,8 @@ impl Qwen4Cuda {
                 self.launch_mtp_body(false)?;
             }
             self.stream.synchronize()?;
+            self.stage_dma_pending = false;
+            self.mtp_dma_pending = false;
             let mut id_bytes = [0u8; 4];
             self.scratch.d_mtp_argmax.read(0, &mut id_bytes)?;
             Ok(i32::from_le_bytes(id_bytes) as u32)
@@ -3953,6 +3995,8 @@ impl Qwen4Cuda {
             off += take;
             if is_last {
                 self.stream.synchronize()?;
+                self.stage_dma_pending = false;
+                self.mtp_dma_pending = false;
                 let mut id_bytes = [0u8; 4];
                 self.scratch.d_argmax.read(0, &mut id_bytes)?;
                 last_pred = i32::from_le_bytes(id_bytes) as u32;

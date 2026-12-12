@@ -2113,11 +2113,12 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
 // `grid = [n_head, split_k, M], block = [256, 1, 1]` (`hd == 256`, 1 thread per head dimension).
 LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     __shared__ float sm0[8], sm1[8], sm2[8], sm3[8];
+    lf_pdl_wait();
     int h = (int)blockIdx.x;
     int sk = (int)blockIdx.y;
     int m = (int)blockIdx.z;
     int split_k = a.split_k_and_flags & 0xFFFF;
-    if (h >= a.n_head || sk >= split_k || m >= a.m || a.hd != 256) return;
+    if (h >= a.n_head || sk >= split_k || m >= a.m || a.hd != 256) { lf_pdl_launch(); return; }
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -2218,6 +2219,7 @@ LF_KERNEL(q4_qsa_attn_splitk_part, Q4QsaArgs) {
     if (tid == 0) {
         a.part_ml[part_idx] = make_float2(m_max, l_sum);
     }
+    lf_pdl_launch();
 }
 
 // Warp-coalesced 256-dim KV load -> packed `uint4` (`8 x f16` at `lane * 8 + 0..7`).
