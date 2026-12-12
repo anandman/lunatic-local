@@ -1378,6 +1378,8 @@ impl Q4Scratch {
         local_cfg: &Qwen4CudaConfig,
         ctx_aligned: usize,
         max_rows: usize,
+        decode_rows: usize,
+        qsa_split_k: usize,
         local_vocab: usize,
         mtp_vocab: usize,
     ) -> Result<Self> {
@@ -1414,8 +1416,13 @@ impl Q4Scratch {
         let q_gate_elems = (max_rows * nh * 2 * hd).max(full_nh * 2 * hd);
         let kv_in_elems = (max_rows * nkv * hd).max(full_nkv * hd);
         let q_buf_elems = (max_rows * nh * hd).max(full_nh * hd);
-        let part_o_elems = (max_rows * QSA_SPLIT_K * nh * hd).max(QSA_SPLIT_K * full_nh * hd);
-        let part_ml_elems = (max_rows * QSA_SPLIT_K * nh).max(QSA_SPLIT_K * full_nh);
+        let part_rows = if nkv > 0 && (nh / nkv) <= 8 {
+            decode_rows.max(8)
+        } else {
+            max_rows
+        };
+        let part_o_elems = (part_rows * qsa_split_k * nh * hd).max(qsa_split_k * full_nh * hd);
+        let part_ml_elems = (part_rows * qsa_split_k * nh).max(qsa_split_k * full_nh);
         let mid_elems = (max_rows * top_k * inter).max(top_k * full_inter);
         let sh_elems = (max_rows * sh_inter).max(full_sh_inter);
         let max_logit_rows = max_rows.min(16).max(4);
@@ -1867,7 +1874,17 @@ impl Qwen4Cuda {
             });
         }
 
-        let scratch = Q4Scratch::allocate(&ctx, &full_cfg, &local_cfg, ctx_aligned, max_rows, weights.local_vocab, mtp_vocab)?;
+        let scratch = Q4Scratch::allocate(
+            &ctx,
+            &full_cfg,
+            &local_cfg,
+            ctx_aligned,
+            max_rows,
+            m_cap.max(8),
+            QSA_SPLIT_K,
+            weights.local_vocab,
+            mtp_vocab,
+        )?;
         let stream_aux = Stream::new(&ctx, 0)?;
         let ev_fork = Event::new_disable_timing(&ctx)?;
         let ev_join = Event::new_disable_timing(&ctx)?;
@@ -2641,9 +2658,27 @@ impl Qwen4Cuda {
                 }
                 let max_pool = (self.ctx_cap / 4) as u32;
                 if max_pool as i32 > top_blk {
-                    unsafe {
-                        self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([max_pool.div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
-                        self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                    if m > 4 && idx_hd == 128 {
+                        let n_pool_max = ((self.tok_hist.len() + m) / 4) as u32;
+                        if n_pool_max as i32 > top_blk {
+                            unsafe {
+                                self.kernels.launch(
+                                    "q4_qsa_idx_score_tc",
+                                    &LaunchConfig::new([n_pool_max.div_ceil(64), (m as u32).div_ceil(32), 1], [128, 1, 1], &self.stream),
+                                    &mut qa_idx,
+                                )?;
+                                self.kernels.launch(
+                                    "q4_qsa_idx_topk",
+                                    &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream),
+                                    &mut qa_idx,
+                                )?;
+                            }
+                        }
+                    } else {
+                        unsafe {
+                            self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([max_pool.div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        }
                     }
                 }
                 let gqa_rep = nh / nkv;
@@ -2651,6 +2686,8 @@ impl Qwen4Cuda {
                 unsafe {
                     if dense_tc {
                         self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
+                    } else if m > 4 && gqa_rep <= 8 {
+                        self.kernels.launch("q4_qsa_sparse_prefill_tc", &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
                         self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;

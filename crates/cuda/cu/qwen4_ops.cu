@@ -2628,6 +2628,340 @@ extern "C" __global__ __launch_bounds__(128, 2) void q4_qsa_prefill_tc(const __g
     }
 }
 
+// Tensor-Core (`HMMA.16816.F32.BF16`) Lightning Indexer scoring (`m > 4`, `idx_hd == 128`):
+// `grid = [ceil(n_pool_max / 64), ceil(M / 32), 1], block = [128, 1, 1]` (`26.1 KiB` smem -> 4 CTAs/SM!).
+// Stages `K_pool[64, 128]` ONCE across all `idx_n_head` heads and `32` query tokens!
+extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_idx_score_tc(const __grid_constant__ Q4QsaArgs a) {
+    __shared__ __align__(128) bf16_t s_k[64][136];
+    __shared__ __align__(128) bf16_t s_q[32][136];
+
+    if (a.m <= 0 || a.idx_hd != 128) return;
+    int p_base = (int)blockIdx.x * 64;
+    int m_base = (int)blockIdx.y * 32;
+    if (m_base >= a.m) return;
+
+    uint32_t pos_max = a.frame[0] + (uint32_t)min(a.m - 1, m_base + 31);
+    uint32_t n_pool_max = (pos_max + 1u) >> 2;
+    if (n_pool_max <= (uint32_t)a.top_blk || (uint32_t)p_base >= n_pool_max) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int wm = wid >> 1; // 0..1 -> M rows [wm*16 .. wm*16+15]
+    int wn = wid & 1;  // 0..1 -> N pools [wn*32 .. wn*32+31]
+
+    int max_pool = a.ctx >> 2;
+    const uint32_t* pool_layer = a.idx_pool + (int64_t)a.layer * max_pool * 64;
+
+    // Load `K_pool[p_base..p_base+63][0..127]` (`f16` packed as `uint32_t` half2 -> `bf16`)
+    for (int idx = tid; idx < 64 * 32; idx += 128) {
+        int pr = idx >> 5;       // 0..63
+        int c4 = (idx & 31) * 4; // 0, 4, ..., 124
+        int pg = p_base + pr;
+        if ((uint32_t)pg < n_pool_max) {
+            uint2 ku = __ldg((const uint2*)(pool_layer + (int64_t)pg * 64 + (c4 >> 1)));
+            float2 f0 = q4_unpack_half2(ku.x);
+            float2 f1 = q4_unpack_half2(ku.y);
+            *(uint2*)&s_k[pr][c4] = make_uint2(q4_pack_bf16x2(f0.x, f0.y), q4_pack_bf16x2(f1.x, f1.y));
+        } else {
+            *(uint2*)&s_k[pr][c4] = make_uint2(0u, 0u);
+        }
+    }
+
+    float score[4][4] = {{0.f}};
+
+    for (int h = 0; h < a.idx_n_head; ++h) {
+        for (int idx = tid; idx < 32 * 32; idx += 128) {
+            int mr = idx >> 5;       // 0..31
+            int c4 = (idx & 31) * 4; // 0, 4, ..., 124
+            int mg = m_base + mr;
+            if (mg < a.m) {
+                float4 qv = __ldg((const float4*)(a.idx_q + ((int64_t)mg * a.idx_n_head + h) * 128 + c4));
+                *(uint2*)&s_q[mr][c4] = make_uint2(q4_pack_bf16x2(qv.x, qv.y), q4_pack_bf16x2(qv.z, qv.w));
+            } else {
+                *(uint2*)&s_q[mr][c4] = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        float dot[4][4] = {{0.f}};
+        int r0 = wm * 16 + g;
+        int r1 = r0 + 8;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            int ko = ks * 16;
+            uint32_t af[4] = {
+                *(const uint32_t*)&s_q[r0][ko + 2 * t],
+                *(const uint32_t*)&s_q[r1][ko + 2 * t],
+                *(const uint32_t*)&s_q[r0][ko + 8 + 2 * t],
+                *(const uint32_t*)&s_q[r1][ko + 8 + 2 * t],
+            };
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int pr = wn * 32 + ni * 8 + g;
+                uint32_t b0 = *(const uint32_t*)&s_k[pr][ko + 2 * t];
+                uint32_t b1 = *(const uint32_t*)&s_k[pr][ko + 8 + 2 * t];
+                q4_mma_bf16_m16n8k16(dot[ni], af, b0, b1);
+            }
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            score[ni][0] += fmaxf(dot[ni][0], 0.f);
+            score[ni][1] += fmaxf(dot[ni][1], 0.f);
+            score[ni][2] += fmaxf(dot[ni][2], 0.f);
+            score[ni][3] += fmaxf(dot[ni][3], 0.f);
+        }
+        __syncthreads();
+    }
+
+    float inv_sqrt = rsqrtf(128.f);
+    int m0 = m_base + wm * 16 + g;
+    int m1 = m0 + 8;
+    uint32_t np0 = (m0 < a.m) ? ((a.frame[0] + (uint32_t)m0 + 1u) >> 2) : 0u;
+    uint32_t np1 = (m1 < a.m) ? ((a.frame[0] + (uint32_t)m1 + 1u) >> 2) : 0u;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        int p0 = p_base + wn * 32 + ni * 8 + 2 * t;
+        int p1 = p0 + 1;
+        if (m0 < a.m && np0 > (uint32_t)a.top_blk) {
+            if ((uint32_t)p0 < np0) a.idx_scores[(int64_t)m0 * max_pool + p0] = score[ni][0] * inv_sqrt;
+            if ((uint32_t)p1 < np0) a.idx_scores[(int64_t)m0 * max_pool + p1] = score[ni][1] * inv_sqrt;
+        }
+        if (m1 < a.m && np1 > (uint32_t)a.top_blk) {
+            if ((uint32_t)p0 < np1) a.idx_scores[(int64_t)m1 * max_pool + p0] = score[ni][2] * inv_sqrt;
+            if ((uint32_t)p1 < np1) a.idx_scores[(int64_t)m1 * max_pool + p1] = score[ni][3] * inv_sqrt;
+        }
+    }
+}
+
+// Tensor-Core (`HMMA.16816.F32.BF16`) Sparse + Dense-Boundary QSA Prefill (`hd == 256`, `1 <= gqa_rep <= 8`):
+// `grid = [n_kv, M, 1], block = [128, 1, 1]` (`22.8 KiB` union-aliased smem -> 4 CTAs/SM, `split_k = 1`, zero `d_part_o`!).
+// Handles both dense tokens (`n_pool <= top_blk`) and sparse tokens (`n_pool > top_blk`, `top_blk * 4 + tail`)
+// inside the same chunk, and writes fused `sigmoid(gate)` + `out_bf16` + `Q8_1_16 (out_q8, out_ds)` directly!
+extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_sparse_prefill_tc(const __grid_constant__ Q4QsaArgs a) {
+    union SharedBuf {
+        bf16_t kv[32][264]; // 16,896 B (+8 bf16 pad -> zero bank conflicts!)
+        bf16_t out[8][256]; //  4,096 B
+    };
+    __shared__ __align__(128) SharedBuf sm;
+    __shared__ __align__(128) bf16_t s_q[8][264]; // 4,224 B
+    __shared__ __align__(16)  float s_sc[8][32];  // 1,024 B
+    __shared__ __align__(16)  bf16_t s_p[8][32];  //   512 B
+    __shared__ float s_al[8];
+    __shared__ float s_rmax[8];
+    __shared__ float s_rsum[8];
+
+    int kvh = (int)blockIdx.x;
+    int m = (int)blockIdx.y;
+    int gqa_rep = a.n_head / a.n_kv;
+    if (kvh >= a.n_kv || m >= a.m || a.hd != 256 || gqa_rep <= 0 || gqa_rep > 8) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int qh0 = kvh * gqa_rep;
+    bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
+
+    uint32_t pos = a.frame[0] + (uint32_t)m;
+    uint32_t n_pool = (pos + 1u) >> 2;
+    uint32_t top_b = (uint32_t)a.top_blk;
+    bool is_sparse = (n_pool > top_b);
+    uint32_t sparse_main = top_b << 2;
+    uint32_t total_keys = is_sparse ? (sparse_main + ((pos + 1u) - (n_pool << 2))) : (pos + 1u);
+    const uint32_t* sel = is_sparse ? (a.idx_sel + (int64_t)m * top_b) : nullptr;
+
+    // Load `Q[0..gqa_rep-1][0..255]` (scaled by `kq_scale`, zero-padded for `q >= gqa_rep`) into `s_q`
+    for (int idx = tid; idx < 8 * 64; idx += 128) {
+        int q = idx >> 6;
+        int c4 = (idx & 63) * 4;
+        if (q < gqa_rep) {
+            float4 qv = __ldg((const float4*)(a.q_out + ((int64_t)m * a.n_head + qh0 + q) * 256 + c4));
+            *(uint2*)&s_q[q][c4] = make_uint2(
+                q4_pack_bf16x2(qv.x * a.kq_scale, qv.y * a.kq_scale),
+                q4_pack_bf16x2(qv.z * a.kq_scale, qv.w * a.kq_scale)
+            );
+        } else {
+            *(uint2*)&s_q[q][c4] = make_uint2(0u, 0u);
+        }
+    }
+    if (tid < 8) {
+        s_rmax[tid] = -FLT_MAX;
+        s_rsum[tid] = 0.f;
+    }
+    __syncthreads();
+
+    int head_u32 = kv_q8 ? 68 : 128;
+    int64_t slot_stride = 2LL * a.n_kv * head_u32;
+    const uint32_t* k_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)kvh * head_u32;
+    const uint32_t* v_layer = a.kv_cache + (int64_t)a.layer * a.ctx * slot_stride + (int64_t)(a.n_kv + kvh) * head_u32;
+
+    auto map_pos = [&](uint32_t idx) -> uint32_t {
+        if (!is_sparse) return idx;
+        if (idx < sparse_main) return (sel[idx >> 2] << 2) | (idx & 3u);
+        return (n_pool << 2) + (idx - sparse_main);
+    };
+
+    auto stage_kv_tile = [&](const uint32_t* layer_base, uint32_t idx0, uint32_t cnt) {
+#pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            uint32_t r = (uint32_t)(step * 4 + wid);
+            if (r < cnt) {
+                uint32_t kv_pos = map_pos(idx0 + r);
+                uint4 u = q4_warp_load_kv256_h8(layer_base + (int64_t)kv_pos * slot_stride, lane, kv_q8);
+                float2 f0 = q4_unpack_half2(u.x), f1 = q4_unpack_half2(u.y);
+                float2 f2 = q4_unpack_half2(u.z), f3 = q4_unpack_half2(u.w);
+                *(uint4*)&sm.kv[r][lane * 8] = make_uint4(
+                    q4_pack_bf16x2(f0.x, f0.y), q4_pack_bf16x2(f1.x, f1.y),
+                    q4_pack_bf16x2(f2.x, f2.y), q4_pack_bf16x2(f3.x, f3.y)
+                );
+            } else {
+                *(uint4*)&sm.kv[r][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+
+    // Each warp owns 64 output dims (`d_base = wid * 64`, 4 M-tiles x N=8 Q heads)
+    float o[4][4] = {{0.f}};
+
+    for (uint32_t idx0 = 0u; idx0 < total_keys; idx0 += 32u) {
+        uint32_t cnt = min(32u, total_keys - idx0);
+        // 1. Stage K[0..cnt-1][0..255]
+        stage_kv_tile(k_layer, idx0, cnt);
+        __syncthreads();
+
+        // 2. Compute `S[32, 8] = K[32, 256] @ Q[8, 256]^T` across all 4 warps (2 key-halves x 2 K-halves)
+        {
+            int k_base = (wid & 1) * 16;
+            int ks_beg = (wid >> 1) * 8;
+            float sd[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int ks = ks_beg; ks < ks_beg + 8; ++ks) {
+                int ko = ks * 16;
+                uint32_t ka[4] = {
+                    *(const uint32_t*)&sm.kv[k_base + g][ko + 2 * t],
+                    *(const uint32_t*)&sm.kv[k_base + 8 + g][ko + 2 * t],
+                    *(const uint32_t*)&sm.kv[k_base + g][ko + 8 + 2 * t],
+                    *(const uint32_t*)&sm.kv[k_base + 8 + g][ko + 8 + 2 * t],
+                };
+                uint32_t qb0 = *(const uint32_t*)&s_q[g][ko + 2 * t];
+                uint32_t qb1 = *(const uint32_t*)&s_q[g][ko + 8 + 2 * t];
+                q4_mma_bf16_m16n8k16(sd, ka, qb0, qb1);
+            }
+            if (wid < 2) {
+                s_sc[2 * t + 0][k_base + g]     = sd[0];
+                s_sc[2 * t + 1][k_base + g]     = sd[1];
+                s_sc[2 * t + 0][k_base + 8 + g] = sd[2];
+                s_sc[2 * t + 1][k_base + 8 + g] = sd[3];
+            }
+            __syncthreads();
+            if (wid >= 2) {
+                bool ok0 = (uint32_t)(k_base + g) < cnt;
+                bool ok1 = (uint32_t)(k_base + 8 + g) < cnt;
+                s_sc[2 * t + 0][k_base + g]     = ok0 ? (s_sc[2 * t + 0][k_base + g]     + sd[0]) : -FLT_MAX;
+                s_sc[2 * t + 1][k_base + g]     = ok0 ? (s_sc[2 * t + 1][k_base + g]     + sd[1]) : -FLT_MAX;
+                s_sc[2 * t + 0][k_base + 8 + g] = ok1 ? (s_sc[2 * t + 0][k_base + 8 + g] + sd[2]) : -FLT_MAX;
+                s_sc[2 * t + 1][k_base + 8 + g] = ok1 ? (s_sc[2 * t + 1][k_base + 8 + g] + sd[3]) : -FLT_MAX;
+            }
+        }
+        __syncthreads();
+
+        // 3. Stage V (sm.kv is free!) while computing online softmax across all 8 Q heads!
+        stage_kv_tile(v_layer, idx0, cnt);
+
+        for (int sub = 0; sub < 2; ++sub) {
+            int q = wid * 2 + sub;
+            float v = s_sc[q][lane];
+            float tile_m = lf_warp_max(v);
+            float old_m = s_rmax[q];
+            float new_m = fmaxf(old_m, tile_m);
+            float al = (old_m > -1e30f && new_m > -1e30f) ? expf(old_m - new_m) : 0.f;
+            float w = ((uint32_t)lane < cnt && new_m > -1e30f) ? expf(v - new_m) : 0.f;
+            float w_sum = lf_warp_sum(w);
+            s_p[q][lane] = lf_tobf(w);
+            if (lane == 0) {
+                s_al[q] = al;
+                s_rsum[q] = fmaf(s_rsum[q], al, w_sum);
+                s_rmax[q] = new_m;
+            }
+        }
+        __syncthreads();
+
+        // 4. Rescale running `o` and accumulate `O^T[64, 8] += V^T[64, 32] @ P^T[32, 8]` on HMMA.16816
+        float al0 = s_al[2 * t + 0];
+        float al1 = s_al[2 * t + 1];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+            o[mi][0] *= al0; o[mi][1] *= al1;
+            o[mi][2] *= al0; o[mi][3] *= al1;
+        }
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int k0 = kk * 16;
+            uint32_t pb0 = *(const uint32_t*)&s_p[g][k0 + 2 * t];
+            uint32_t pb1 = *(const uint32_t*)&s_p[g][k0 + 8 + 2 * t];
+#pragma unroll
+            for (int mi = 0; mi < 4; ++mi) {
+                int d0 = wid * 64 + mi * 16;
+                uint32_t va[4];
+#if LF_ARCH >= 800
+                int lm = lane >> 3;
+                int lr = lane & 7;
+                const void* vp = &sm.kv[k0 + (lm >> 1) * 8 + lr][d0 + (lm & 1) * 8];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(va[0]), "=r"(va[1]), "=r"(va[2]), "=r"(va[3])
+                             : "r"(lf_smem_u32(vp)));
+#else
+                int dr0 = d0 + g, dr1 = dr0 + 8;
+                va[0] = q4_pack_bf16x2(lf_bf(sm.kv[k0 + 2 * t][dr0]),     lf_bf(sm.kv[k0 + 2 * t + 1][dr0]));
+                va[1] = q4_pack_bf16x2(lf_bf(sm.kv[k0 + 2 * t][dr1]),     lf_bf(sm.kv[k0 + 2 * t + 1][dr1]));
+                va[2] = q4_pack_bf16x2(lf_bf(sm.kv[k0 + 8 + 2 * t][dr0]), lf_bf(sm.kv[k0 + 8 + 2 * t + 1][dr0]));
+                va[3] = q4_pack_bf16x2(lf_bf(sm.kv[k0 + 8 + 2 * t][dr1]), lf_bf(sm.kv[k0 + 8 + 2 * t + 1][dr1]));
+#endif
+                q4_mma_bf16_m16n8k16(o[mi], va, pb0, pb1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: divide by `s_rsum`, multiply `sigmoid(gate_out)`, stage into `sm.out[8][256]`, emit BF16 + Q8_1_16!
+    int q0 = 2 * t + 0;
+    int q1 = 2 * t + 1;
+    float inv0 = (s_rsum[q0] > 0.f) ? (1.f / s_rsum[q0]) : 0.f;
+    float inv1 = (s_rsum[q1] > 0.f) ? (1.f / s_rsum[q1]) : 0.f;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+        int dr0 = wid * 64 + mi * 16 + g;
+        int dr1 = dr0 + 8;
+        if (q0 < gqa_rep) {
+            const float* gr0 = a.gate_out + ((int64_t)m * a.n_head + qh0 + q0) * 256;
+            sm.out[q0][dr0] = lf_tobf(o[mi][0] * inv0 * lf_sigmoid(gr0[dr0]));
+            sm.out[q0][dr1] = lf_tobf(o[mi][2] * inv0 * lf_sigmoid(gr0[dr1]));
+        }
+        if (q1 < gqa_rep) {
+            const float* gr1 = a.gate_out + ((int64_t)m * a.n_head + qh0 + q1) * 256;
+            sm.out[q1][dr0] = lf_tobf(o[mi][1] * inv1 * lf_sigmoid(gr1[dr0]));
+            sm.out[q1][dr1] = lf_tobf(o[mi][3] * inv1 * lf_sigmoid(gr1[dr1]));
+        }
+    }
+    __syncthreads();
+
+    for (int sub = 0; sub < 2; ++sub) {
+        int q = wid * 2 + sub;
+        if (q < gqa_rep) {
+            int64_t h_off = ((int64_t)m * a.n_head + qh0 + q) * 256;
+            int64_t ds_off = ((int64_t)m * a.n_head + qh0 + q) * 16;
+#pragma unroll
+            for (int b32 = 0; b32 < 8; ++b32) {
+                float v = lf_bf(sm.out[q][b32 * 32 + lane]);
+                q4_warp_store_bf16_q8(v, h_off + b32 * 32, ds_off + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
+            }
+        }
+    }
+}
+
 // Merge `split_k` online-softmax partials, apply `sigmoid(gate)`, and write `out_bf16` + `Q8_1_16` `(out_q8, out_ds)`.
 // `grid = [n_head, M, 1], block = [256, 1, 1]`.
 LF_KERNEL(q4_qsa_attn_reduce_gate_q8, Q4QsaArgs) {

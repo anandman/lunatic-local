@@ -49,8 +49,10 @@ fn qwen4_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "q4_qsa_prep",
         "q4_qsa_idx_prep",
         "q4_qsa_idx_score",
+        "q4_qsa_idx_score_tc",
         "q4_qsa_idx_topk",
         "q4_qsa_attn_splitk_part",
+        "q4_qsa_sparse_prefill_tc",
         "q4_qsa_attn_reduce_gate_q8",
         "q4_router_top8_softmax",
         "q4_swiglu_q8",
@@ -872,6 +874,205 @@ fn qwen4_batched_mtp_prefill_matches_serial_m1() -> Result<()> {
         let off = mi * hc * 2 * n;
         assert_eq!(&got_bf16[off..off + hc * 2 * n], &ref_bf16[..], "batched MTP prep bf16 mismatch at mi={mi}");
         assert_eq!(&got_q8[off..off + hc * 2 * n], &ref_q8[..], "batched MTP prep q8 mismatch at mi={mi}");
+    }
+    Ok(())
+}
+
+#[test]
+fn qwen4_qsa_sparse_prefill_tc_and_idx_score_tc_parity() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    // 1. `q4_qsa_idx_score_tc` vs scalar `q4_qsa_idx_score` (`m = 48, n_pool = 320, idx_nh = 4, idx_hd = 128`)
+    {
+        let (m, n_pool, idx_nh, idx_hd, top_blk) = (48usize, 320usize, 4usize, 128usize, 16usize);
+        let ctx_len = n_pool * 4;
+        let pos0 = ctx_len - m;
+        let idx_q: Vec<f32> = (0..m * idx_nh * idx_hd)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.7)
+            .collect();
+        let idx_pool_f16: Vec<u16> = (0..n_pool * idx_hd)
+            .map(|i| half::f16::from_f32(((i as f32) * 0.053).cos() * 0.6).to_bits())
+            .collect();
+        let d_iq = DeviceBuffer::alloc(&ctx, idx_q.len() * 4)?;
+        d_iq.write(0, bytemuck::cast_slice(&idx_q))?;
+        let d_ip = DeviceBuffer::alloc(&ctx, idx_pool_f16.len() * 2)?;
+        d_ip.write(0, bytemuck::cast_slice(&idx_pool_f16))?;
+        let d_sc_ref = DeviceBuffer::alloc(&ctx, m * n_pool * 4)?;
+        let d_sc_tc = DeviceBuffer::alloc(&ctx, m * n_pool * 4)?;
+        d_sc_ref.zero()?;
+        d_sc_tc.zero()?;
+        let d_fr = DeviceBuffer::alloc(&ctx, 16)?;
+        d_fr.write(0, bytemuck::cast_slice(&[pos0 as u32, 0, 1, 0]))?;
+
+        let mut qa = Q4QsaArgs {
+            idx_q: d_iq.ptr(),
+            idx_pool: d_ip.ptr(),
+            idx_scores: d_sc_ref.ptr(),
+            frame: d_fr.ptr(),
+            m: m as i32,
+            layer: 0,
+            ctx: ctx_len as i32,
+            idx_n_head: idx_nh as i32,
+            idx_hd: idx_hd as i32,
+            top_blk: top_blk as i32,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([(n_pool as u32).div_ceil(8), 1, 1], [256, 1, 1], &stream), &mut qa)?;
+        }
+        qa.idx_scores = d_sc_tc.ptr();
+        unsafe {
+            kernels.launch(
+                "q4_qsa_idx_score_tc",
+                &LaunchConfig::new([(n_pool as u32).div_ceil(64), (m as u32).div_ceil(32), 1], [128, 1, 1], &stream),
+                &mut qa,
+            )?;
+        }
+        stream.synchronize()?;
+        let mut r_ref = vec![0.0f32; m * n_pool];
+        let mut r_tc = vec![0.0f32; m * n_pool];
+        d_sc_ref.read(0, bytemuck::cast_slice_mut(&mut r_ref))?;
+        d_sc_tc.read(0, bytemuck::cast_slice_mut(&mut r_tc))?;
+        let mut max_err = 0.0f32;
+        for mi in 0..m {
+            let np = (pos0 + mi + 1) >> 2;
+            for p in 0..np {
+                let err = (r_ref[mi * n_pool + p] - r_tc[mi * n_pool + p]).abs();
+                max_err = max_err.max(err);
+            }
+        }
+        assert!(max_err < 2e-2, "q4_qsa_idx_score_tc max_err={max_err}");
+    }
+
+    // 2. `q4_qsa_sparse_prefill_tc` vs scalar `q4_qsa_attn_splitk_part + reduce` across dense->sparse boundary!
+    //    `top_blk = 16` -> threshold 64 tokens. `pos0 = 48, m = 32` -> tokens 0..15 dense, 16..31 sparse + tail!
+    for &kv_q8 in &[false, true] {
+        let (nh, nkv, hd, top_blk) = (8usize, 1usize, 256usize, 16usize);
+        let (ctx_len, pos0, m) = (128usize, 48usize, 32usize);
+        let split_k = 4usize;
+
+        let q_out: Vec<f32> = (0..m * nh * hd).map(|i| ((i as f32) * 0.041).sin() * 0.5).collect();
+        let gate_out: Vec<f32> = (0..m * nh * hd).map(|i| ((i as f32) * 0.029).cos() * 0.8).collect();
+        let k_all: Vec<f32> = (0..ctx_len * nkv * hd).map(|i| ((i as f32) * 0.031).cos() * 0.6).collect();
+        let v_all: Vec<f32> = (0..ctx_len * nkv * hd).map(|i| ((i as f32) * 0.019).sin() * 0.6).collect();
+
+        let head_u32 = if kv_q8 { 68usize } else { 128usize };
+        let slot_stride = 2 * nkv * head_u32;
+        let mut kv_raw = vec![0u32; ctx_len * slot_stride];
+        for p in 0..ctx_len {
+            for kh in 0..nkv {
+                for is_v in 0..2usize {
+                    let src = if is_v == 0 {
+                        &k_all[(p * nkv + kh) * hd..(p * nkv + kh + 1) * hd]
+                    } else {
+                        &v_all[(p * nkv + kh) * hd..(p * nkv + kh + 1) * hd]
+                    };
+                    let dst = &mut kv_raw[p * slot_stride + (is_v * nkv + kh) * head_u32..p * slot_stride + (is_v * nkv + kh + 1) * head_u32];
+                    if !kv_q8 {
+                        for j in 0..128 {
+                            let h0 = half::f16::from_f32(src[2 * j]).to_bits() as u32;
+                            let h1 = half::f16::from_f32(src[2 * j + 1]).to_bits() as u32;
+                            dst[j] = h0 | (h1 << 16);
+                        }
+                    } else {
+                        let mut scs = [0u16; 8];
+                        for blk in 0..8 {
+                            let sl = &src[blk * 32..(blk + 1) * 32];
+                            let amax = sl.iter().fold(0.0f32, |mx, &v| mx.max(v.abs()));
+                            let d = amax / 127.0;
+                            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            scs[blk] = half::f16::from_f32(d).to_bits();
+                            for w in 0..8 {
+                                let mut pk = 0u32;
+                                for b in 0..4 {
+                                    let q = (sl[w * 4 + b] * inv).round().clamp(-127.0, 127.0) as i8;
+                                    pk |= ((q as u8) as u32) << (8 * b);
+                                }
+                                dst[4 + blk * 8 + w] = pk;
+                            }
+                        }
+                        for pair in 0..4 {
+                            dst[pair] = (scs[2 * pair] as u32) | ((scs[2 * pair + 1] as u32) << 16);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Valid sorted sparse selection blocks for every token `m`
+        let mut idx_sel = vec![0u32; m * top_blk];
+        for mi in 0..m {
+            let np = ((pos0 + mi + 1) >> 2).max(top_blk);
+            for bi in 0..top_blk {
+                idx_sel[mi * top_blk + bi] = ((bi * (np - 1)) / top_blk) as u32;
+            }
+        }
+
+        let d_q = DeviceBuffer::alloc(&ctx, q_out.len() * 4)?;
+        d_q.write(0, bytemuck::cast_slice(&q_out))?;
+        let d_g = DeviceBuffer::alloc(&ctx, gate_out.len() * 4)?;
+        d_g.write(0, bytemuck::cast_slice(&gate_out))?;
+        let d_kv = DeviceBuffer::alloc(&ctx, kv_raw.len() * 4)?;
+        d_kv.write(0, bytemuck::cast_slice(&kv_raw))?;
+        let d_sel = DeviceBuffer::alloc(&ctx, idx_sel.len() * 4)?;
+        d_sel.write(0, bytemuck::cast_slice(&idx_sel))?;
+        let d_fr = DeviceBuffer::alloc(&ctx, 16)?;
+        d_fr.write(0, bytemuck::cast_slice(&[pos0 as u32, 0, 1, 0]))?;
+        let d_po = DeviceBuffer::alloc(&ctx, m * split_k * nh * hd * 4)?;
+        let d_pml = DeviceBuffer::alloc(&ctx, m * split_k * nh * 8)?;
+        let d_ref_bf = DeviceBuffer::alloc(&ctx, m * nh * hd * 2)?;
+        let d_ref_q8 = DeviceBuffer::alloc(&ctx, m * nh * hd)?;
+        let d_ref_ds = DeviceBuffer::alloc(&ctx, m * nh * (hd / 16) * 8)?;
+        let d_tc_bf = DeviceBuffer::alloc(&ctx, m * nh * hd * 2)?;
+        let d_tc_q8 = DeviceBuffer::alloc(&ctx, m * nh * hd)?;
+        let d_tc_ds = DeviceBuffer::alloc(&ctx, m * nh * (hd / 16) * 8)?;
+
+        let sk_flags = (split_k as i32) | if kv_q8 { 0x10000 } else { 0 };
+        let mut qa = Q4QsaArgs {
+            q_out: d_q.ptr(),
+            gate_out: d_g.ptr(),
+            kv_cache: d_kv.ptr(),
+            idx_sel: d_sel.ptr(),
+            part_o: d_po.ptr(),
+            part_ml: d_pml.ptr(),
+            out_bf16: d_ref_bf.ptr(),
+            out_q8: d_ref_q8.ptr(),
+            out_ds: d_ref_ds.ptr(),
+            frame: d_fr.ptr(),
+            m: m as i32,
+            layer: 0,
+            ctx: ctx_len as i32,
+            n_head: nh as i32,
+            n_kv: nkv as i32,
+            hd: hd as i32,
+            top_blk: top_blk as i32,
+            split_k_and_flags: sk_flags,
+            kq_scale: (hd as f32).sqrt().recip(),
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, split_k as u32, m as u32], [256, 1, 1], &stream), &mut qa)?;
+            kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+        }
+        qa.out_bf16 = d_tc_bf.ptr();
+        qa.out_q8 = d_tc_q8.ptr();
+        qa.out_ds = d_tc_ds.ptr();
+        unsafe {
+            kernels.launch("q4_qsa_sparse_prefill_tc", &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &stream), &mut qa)?;
+        }
+        stream.synchronize()?;
+
+        let mut ref_u16 = vec![0u16; m * nh * hd];
+        let mut tc_u16 = vec![0u16; m * nh * hd];
+        d_ref_bf.read(0, bytemuck::cast_slice_mut(&mut ref_u16))?;
+        d_tc_bf.read(0, bytemuck::cast_slice_mut(&mut tc_u16))?;
+        let max_err = ref_u16
+            .iter()
+            .zip(&tc_u16)
+            .map(|(&a, &b)| (bf16::from_bits(a).to_f32() - bf16::from_bits(b).to_f32()).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-2, "q4_qsa_sparse_prefill_tc kv_q8={kv_q8} max_err={max_err}");
     }
     Ok(())
 }
