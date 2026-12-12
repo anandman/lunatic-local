@@ -16,7 +16,8 @@ use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4Q
 use crate::qsc_cuda::{stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
-    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, Kernels, LaunchConfig, MemBuffer, Sm, Stream,
+    copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels, LaunchConfig,
+    MemBuffer, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::upload_f32s;
@@ -284,13 +285,21 @@ impl Qwen4CudaConfig {
         (self.ple_conv_kernel.saturating_sub(1)) * self.ple_ngram_size
     }
 
-    /// Compute the `ple_n_heads` row indices in `per_layer_token_embd.weight`.
-    pub fn ple_row_indices(&self, cur_tok: u32, prev_tokens: &[u32]) -> Vec<u32> {
+    /// Compute the `ple_n_heads` row indices into `out[..ple_n_heads]` with zero heap allocations.
+    pub fn ple_row_indices_into(&self, cur_tok: u32, prev_tokens: &[u32], out: &mut [u32]) {
         let n_gram = self.ple_ngram_size as usize;
         let per_gram = self.ple_heads_per_ngram as usize;
         let n_heads = self.ple_n_heads as usize;
+        debug_assert!(out.len() >= n_heads);
         let eos = self.ple_eos_token_id;
-        let mut ctx = vec![0u64; n_gram];
+        let mut ctx_stack = [0u64; 16];
+        let mut ctx_heap = Vec::new();
+        let ctx: &mut [u64] = if n_gram <= ctx_stack.len() {
+            &mut ctx_stack[..n_gram]
+        } else {
+            ctx_heap.resize(n_gram, 0);
+            &mut ctx_heap[..]
+        };
         ctx[0] = cur_tok as u64;
         let mut cut = false;
         for s in 1..n_gram {
@@ -307,7 +316,6 @@ impl Qwen4CudaConfig {
                 }
             }
         }
-        let mut out = vec![0u32; n_heads];
         for n in 2..=n_gram {
             let mut mixed = ctx[0].wrapping_mul(self.ple_layer_multipliers[0]);
             for j in 1..n {
@@ -319,6 +327,12 @@ impl Qwen4CudaConfig {
                 out[h_i] = (mixed % self.ple_head_vocab_sizes[h_i] as u64) as u32 + self.ple_head_offsets[h_i];
             }
         }
+    }
+
+    /// Compute the `ple_n_heads` row indices in `per_layer_token_embd.weight`.
+    pub fn ple_row_indices(&self, cur_tok: u32, prev_tokens: &[u32]) -> Vec<u32> {
+        let mut out = vec![0u32; self.ple_n_heads as usize];
+        self.ple_row_indices_into(cur_tok, prev_tokens, &mut out);
         out
     }
 
@@ -624,7 +638,131 @@ impl PlePreadTable {
     }
 }
 
+/// Zero-copy `mmap`-backed PLE Engram table: eliminates `pread` syscalls, mutex locks, threadpool wakeups,
+/// and per-token heap allocations during decode, and parallelizes prefill dequantization across CPU cores.
+pub struct PleMmapTable {
+    _file: File,
+    mmap: memmap2::Mmap,
+    data_offset: usize,
+    row_bytes: usize,
+    row_elems: usize,
+    n_rows: u64,
+    canon: Canonical,
+    scale: f32,
+}
+
+impl PleMmapTable {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (_meta, tensors, data_start) = Gguf::open_header_only(path)?;
+        let t = tensors
+            .iter()
+            .find(|t| t.name == "per_layer_token_embd.weight")
+            .ok_or_else(|| anyhow!("no per_layer_token_embd.weight in {}", path.display()))?;
+        let ty = t.ty.ok_or_else(|| anyhow!("unsupported PLE type id {}", t.ty_raw))?;
+        let canon = Canonical::from_ggml(ty)
+            .ok_or_else(|| anyhow!("unsupported PLE canonical type {}", ty.name()))?;
+        let row_elems = *t.dims.first().context("empty PLE dims")? as usize;
+        let n_rows = *t.dims.get(1).context("missing PLE row count")?;
+        let row_bytes = ty.nbytes(&[row_elems as u64]) as usize;
+
+        let file = File::open(path)?;
+        let mut scale = 1.0f32;
+        if let Some(st) = tensors.iter().find(|t| t.name == "per_layer_token_embd.scale") {
+            let mut sb = [0u8; 4];
+            file.read_exact_at(&mut sb, data_start + st.offset)?;
+            scale = f32::from_le_bytes(sb);
+        }
+        let data_offset = usize::try_from(data_start + t.offset).context("PLE data_offset overflow")?;
+        let need_end = data_offset
+            .checked_add((n_rows as usize).checked_mul(row_bytes).context("PLE table size overflow")?)
+            .context("PLE end offset overflow")?;
+        let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
+        ensure!(mmap.len() >= need_end, "PLE file truncated ({} < {need_end})", mmap.len());
+        Ok(Self {
+            _file: file,
+            mmap,
+            data_offset,
+            row_bytes,
+            row_elems,
+            n_rows,
+            canon,
+            scale,
+        })
+    }
+
+    #[inline]
+    fn dequant_one(&self, r: u64, dst: &mut [u16], frow: &mut [f32]) {
+        let off = self.data_offset + (r as usize) * self.row_bytes;
+        dequant_row(self.canon, &self.mmap[off..off + self.row_bytes], frow);
+        if self.scale != 1.0 {
+            for (o, &v) in dst.iter_mut().zip(frow.iter()) {
+                *o = bf16::from_f32(v * self.scale).to_bits();
+            }
+        } else {
+            for (o, &v) in dst.iter_mut().zip(frow.iter()) {
+                *o = bf16::from_f32(v).to_bits();
+            }
+        }
+    }
+
+    pub fn gather_into_bf16(&self, rows: &[u32], out_bf16: &mut [u16]) -> Result<()> {
+        debug_assert_eq!(out_bf16.len(), rows.len() * self.row_elems);
+        for &r_u32 in rows {
+            ensure!((r_u32 as u64) < self.n_rows, "PLE row {r_u32} out of range (n_rows={})", self.n_rows);
+        }
+        let re = self.row_elems;
+        if rows.len() <= 32 {
+            let mut fstack = [0.0f32; 512];
+            let mut fheap = Vec::new();
+            let frow: &mut [f32] = if re <= fstack.len() {
+                &mut fstack[..re]
+            } else {
+                fheap.resize(re, 0.0);
+                &mut fheap[..]
+            };
+            for (i, &r_u32) in rows.iter().enumerate() {
+                self.dequant_one(r_u32 as u64, &mut out_bf16[i * re..(i + 1) * re], frow);
+            }
+            return Ok(());
+        }
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8)
+            .clamp(1, 16)
+            .min(rows.len().div_ceil(16));
+        let chunk_r = rows.len().div_ceil(n_thr).max(1);
+        std::thread::scope(|scope| {
+            let mut out_rest = out_bf16;
+            let mut r_off = 0usize;
+            while r_off < rows.len() {
+                let cnt = chunk_r.min(rows.len() - r_off);
+                let row_sl = &rows[r_off..r_off + cnt];
+                let (dst_sl, next) = out_rest.split_at_mut(cnt * re);
+                out_rest = next;
+                r_off += cnt;
+                scope.spawn(move || {
+                    let mut fstack = [0.0f32; 512];
+                    let mut fheap = Vec::new();
+                    let frow: &mut [f32] = if re <= fstack.len() {
+                        &mut fstack[..re]
+                    } else {
+                        fheap.resize(re, 0.0);
+                        &mut fheap[..]
+                    };
+                    for (i, &r_u32) in row_sl.iter().enumerate() {
+                        self.dequant_one(r_u32 as u64, &mut dst_sl[i * re..(i + 1) * re], frow);
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+}
+
 pub enum CudaPleStore {
+    HostMmap {
+        table: Arc<PleMmapTable>,
+    },
     HostPread {
         table: Arc<Mutex<PlePreadTable>>,
     },
@@ -647,9 +785,23 @@ impl CudaPleStore {
 
     pub fn mode_label(&self) -> &'static str {
         match self {
+            Self::HostMmap { .. } => "HostMmap",
             Self::HostPread { .. } => "HostPread",
             Self::VramSharded { .. } => "VramSharded",
         }
+    }
+
+    /// Open host-side PLE store: defaults to zero-copy `HostMmap`, falling back cleanly to `HostPread`
+    /// if `LUNATIC_PLE_PREAD=1` is set or `mmap` fails.
+    pub fn open_host(path: &Path) -> Result<Self> {
+        if !env_flag("LUNATIC_PLE_PREAD") {
+            if let Ok(t) = PleMmapTable::open(path) {
+                return Ok(Self::HostMmap { table: Arc::new(t) });
+            }
+        }
+        Ok(Self::HostPread {
+            table: Arc::new(Mutex::new(PlePreadTable::open(path, 512)?)),
+        })
     }
 
     /// Stream-upload rows `[row_start..row_end)` of `per_layer_token_embd.weight` directly into VRAM
@@ -1312,7 +1464,45 @@ impl Qwen4Weights {
 
 // ======================= Scratch, State & Prefix Cache =======================
 
+/// Page-locked host staging buffer with automatic pageable `Vec` fallback if `RLIMIT_MEMLOCK` denies pinning.
+enum PinnedStage {
+    Pinned(HostMappedBuffer),
+    Pageable(Vec<u8>),
+}
+
+impl PinnedStage {
+    fn alloc(ctx: &Context, bytes: usize) -> Self {
+        let len = bytes.max(16);
+        match HostMappedBuffer::alloc_zeroed(ctx, len) {
+            Ok(hb) => Self::Pinned(hb),
+            Err(_) => Self::Pageable(vec![0u8; len]),
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Pinned(hb) => hb.host_ptr() as *const u8,
+            Self::Pageable(v) => v.as_ptr(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pinned(hb) => hb.host_slice_mut(),
+            Self::Pageable(v) => v.as_mut_slice(),
+        }
+    }
+}
+
 struct Q4Scratch {
+    h_tokens: PinnedStage,
+    h_frame: PinnedStage,
+    h_ple_rows: PinnedStage,
+    h_ple_bf16: PinnedStage,
+    h_mtp_stage: PinnedStage,
+    tmp_ple_rows: Vec<u32>,
     d_tokens: DeviceBuffer,
     d_frame: DeviceBuffer,
     d_res_hc: DeviceBuffer,
@@ -1455,6 +1645,12 @@ impl Q4Scratch {
         d_eoff.zero()?;
 
         Ok(Self {
+            h_tokens: PinnedStage::alloc(ctx, align256(max_rows * 4)),
+            h_frame: PinnedStage::alloc(ctx, 64),
+            h_ple_rows: PinnedStage::alloc(ctx, align256(max_rows * ple_heads * 4)),
+            h_ple_bf16: PinnedStage::alloc(ctx, align256(max_rows * pe_dim * 2)),
+            h_mtp_stage: PinnedStage::alloc(ctx, 64),
+            tmp_ple_rows: Vec::with_capacity(max_rows * ple_heads),
             d_tokens: alloc(max_rows * 4)?,
             d_frame: alloc(16)?,
             d_res_hc: alloc(max_rows * hc_dim * 4)?,
@@ -1664,9 +1860,7 @@ impl Qwen4Cuda {
         };
         let ple = match ple_file {
             Some(ref p) if use_vram_ple => Some(CudaPleStore::upload_vram_shard(&ctx, p, &full_cfg, 0, 1)?),
-            Some(ref p) => Some(CudaPleStore::HostPread {
-                table: Arc::new(Mutex::new(PlePreadTable::open(p, 512)?)),
-            }),
+            Some(ref p) => Some(CudaPleStore::open_host(p)?),
             None => None,
         };
 
@@ -1750,13 +1944,17 @@ impl Qwen4Cuda {
                 let p1 = CudaPleStore::upload_vram_shard(&ctx1, p, &full_cfg, 1, 2)?;
                 (Some(p0), Some(p1))
             }
-            Some(ref p) => {
-                let shared = Arc::new(Mutex::new(PlePreadTable::open(p, 512)?));
-                (
-                    Some(CudaPleStore::HostPread { table: Arc::clone(&shared) }),
-                    Some(CudaPleStore::HostPread { table: shared }),
-                )
-            }
+            Some(ref p) => match CudaPleStore::open_host(p)? {
+                CudaPleStore::HostMmap { table } => (
+                    Some(CudaPleStore::HostMmap { table: Arc::clone(&table) }),
+                    Some(CudaPleStore::HostMmap { table }),
+                ),
+                CudaPleStore::HostPread { table } => (
+                    Some(CudaPleStore::HostPread { table: Arc::clone(&table) }),
+                    Some(CudaPleStore::HostPread { table }),
+                ),
+                CudaPleStore::VramSharded { .. } => unreachable!(),
+            },
             None => (None, None),
         };
 
@@ -2338,7 +2536,7 @@ impl Qwen4Cuda {
                     }
                     *local_heads * *head_dim
                 }
-                Some(CudaPleStore::HostPread { .. }) => {
+                Some(CudaPleStore::HostPread { .. }) | Some(CudaPleStore::HostMmap { .. }) => {
                     let pdim = self.full_cfg.ple_emb_dim() as usize;
                     let mut qa = QscQuantXArgs {
                         x_bf16: self.scratch.d_ple_emb_bf16.ptr(),
@@ -3213,38 +3411,91 @@ impl Qwen4Cuda {
 
     fn stage_trunk_inputs(&mut self, tokens: &[u32], pos0: usize, ring_commit: bool) -> Result<()> {
         let m = tokens.len();
-        let toks_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&toks_i32), &self.stream)?;
-        let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit)];
-        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+        {
+            let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_tokens.as_mut_slice()[..m * 4]);
+            for (o, &t) in dst.iter_mut().zip(tokens) {
+                *o = t as i32;
+            }
+            unsafe {
+                self.scratch.d_tokens.write_from_ptr_async(0, self.scratch.h_tokens.as_ptr(), m * 4, &self.stream)?;
+            }
+        }
+        {
+            let frame = [pos0 as u32, self.live_slot as u32, self.n_state_slots as u32, u32::from(ring_commit)];
+            self.scratch.h_frame.as_mut_slice()[..16].copy_from_slice(bytemuck::cast_slice(&frame));
+            unsafe {
+                self.scratch.d_frame.write_from_ptr_async(0, self.scratch.h_frame.as_ptr(), 16, &self.stream)?;
+            }
+        }
 
         if let Some(ref ple) = self.ple {
             let base_len = pos0.min(self.tok_hist.len());
-            let mut tmp_hist: Vec<u32> = self.tok_hist[base_len.saturating_sub(2)..base_len].to_vec();
+            let prev_need = self.full_cfg.ple_ngram_size.saturating_sub(1) as usize;
             let full_heads = self.full_cfg.ple_n_heads as usize;
-            let mut all_rows = Vec::with_capacity(m * full_heads);
-            for &tok in tokens {
-                all_rows.extend_from_slice(&self.full_cfg.ple_row_indices(tok, &tmp_hist));
-                tmp_hist.push(tok);
+            self.scratch.tmp_ple_rows.resize(m * full_heads, 0);
+
+            if m == 1 {
+                let prev_sl = &self.tok_hist[base_len.saturating_sub(prev_need)..base_len];
+                self.full_cfg.ple_row_indices_into(tokens[0], prev_sl, &mut self.scratch.tmp_ple_rows[..full_heads]);
+            } else {
+                let hist_tail = &self.tok_hist[base_len.saturating_sub(prev_need)..base_len];
+                let mut ring = [0u32; 16];
+                let mut rlen = hist_tail.len().min(ring.len());
+                ring[..rlen].copy_from_slice(&hist_tail[hist_tail.len() - rlen..]);
+                for (mi, &tok) in tokens.iter().enumerate() {
+                    self.full_cfg.ple_row_indices_into(
+                        tok,
+                        &ring[..rlen],
+                        &mut self.scratch.tmp_ple_rows[mi * full_heads..(mi + 1) * full_heads],
+                    );
+                    if prev_need > 0 {
+                        if rlen < prev_need.min(ring.len()) {
+                            ring[rlen] = tok;
+                            rlen += 1;
+                        } else if rlen > 0 {
+                            ring.copy_within(1..rlen, 0);
+                            ring[rlen - 1] = tok;
+                        }
+                    }
+                }
             }
+
+            let all_rows = &self.scratch.tmp_ple_rows[..m * full_heads];
             match ple {
                 CudaPleStore::VramSharded { head_start, local_heads, .. } => {
-                    let mut loc_rows = Vec::with_capacity(m * *local_heads);
+                    let n_loc = m * *local_heads;
+                    let dst = bytemuck::cast_slice_mut::<u8, i32>(&mut self.scratch.h_ple_rows.as_mut_slice()[..n_loc * 4]);
                     for mi in 0..m {
                         let base = mi * full_heads + *head_start;
                         for h_i in 0..*local_heads {
-                            loc_rows.push(all_rows[base + h_i] as i32);
+                            dst[mi * *local_heads + h_i] = all_rows[base + h_i] as i32;
                         }
                     }
-                    self.scratch.d_ple_rows.write_async(0, bytemuck::cast_slice(&loc_rows), &self.stream)?;
+                    unsafe {
+                        self.scratch.d_ple_rows.write_from_ptr_async(0, self.scratch.h_ple_rows.as_ptr(), n_loc * 4, &self.stream)?;
+                    }
+                }
+                CudaPleStore::HostMmap { table } => {
+                    let t_io = std::time::Instant::now();
+                    let pe_dim = self.full_cfg.ple_emb_dim() as usize;
+                    let n_bytes = m * pe_dim * 2;
+                    let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                    table.gather_into_bf16(all_rows, dst)?;
+                    self.ple_io_secs += t_io.elapsed().as_secs_f64();
+                    unsafe {
+                        self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                    }
                 }
                 CudaPleStore::HostPread { table } => {
                     let t_io = std::time::Instant::now();
                     let pe_dim = self.full_cfg.ple_emb_dim() as usize;
-                    let mut ple_bf = vec![0u16; m * pe_dim];
-                    table.lock().unwrap().gather_into_bf16(&all_rows, &mut ple_bf)?;
+                    let n_bytes = m * pe_dim * 2;
+                    let dst = bytemuck::cast_slice_mut::<u8, u16>(&mut self.scratch.h_ple_bf16.as_mut_slice()[..n_bytes]);
+                    table.lock().unwrap().gather_into_bf16(all_rows, dst)?;
                     self.ple_io_secs += t_io.elapsed().as_secs_f64();
-                    self.scratch.d_ple_emb_bf16.write_async(0, bytemuck::cast_slice(&ple_bf), &self.stream)?;
+                    unsafe {
+                        self.scratch.d_ple_emb_bf16.write_from_ptr_async(0, self.scratch.h_ple_bf16.as_ptr(), n_bytes, &self.stream)?;
+                    }
                 }
             }
         }
@@ -3375,9 +3626,16 @@ impl Qwen4Cuda {
     fn run_mtp_step(&mut self, tok: u32, pos: usize, kv_only: bool) -> Result<u32> {
         self.ctx.bind()?;
         let tok_i32 = tok as i32;
-        self.scratch.d_mtp_tok.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
         let frame = [pos as u32, 0u32, 1u32, 0u32];
-        self.scratch.d_mtp_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+        {
+            let st = self.scratch.h_mtp_stage.as_mut_slice();
+            st[0..4].copy_from_slice(&tok_i32.to_le_bytes());
+            st[16..32].copy_from_slice(bytemuck::cast_slice(&frame));
+            unsafe {
+                self.scratch.d_mtp_tok.write_from_ptr_async(0, self.scratch.h_mtp_stage.as_ptr(), 4, &self.stream)?;
+                self.scratch.d_mtp_frame.write_from_ptr_async(0, self.scratch.h_mtp_stage.as_ptr().add(16), 16, &self.stream)?;
+            }
+        }
 
         let use_graph = !env_flag("QWEN4_NO_GRAPH");
         if kv_only {

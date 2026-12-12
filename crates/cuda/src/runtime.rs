@@ -510,15 +510,23 @@ impl DeviceBuffer {
     }
 
     pub fn write_async(&self, off: usize, src: &[u8], stream: &Stream) -> Result<()> {
-        if off.checked_add(src.len()).is_none_or(|e| e > self.len) {
-            bail!("DeviceBuffer::write_async {off}+{} > {}", src.len(), self.len);
+        unsafe { self.write_from_ptr_async(off, src.as_ptr(), src.len(), stream) }
+    }
+
+    /// Asynchronous host-to-device copy from a raw host pointer (truly non-blocking DMA when `src` is pinned).
+    ///
+    /// # Safety
+    /// `src` must be valid for reads of `len` bytes until the copy completes on `stream` (or immediately if pinned).
+    pub unsafe fn write_from_ptr_async(&self, off: usize, src: *const u8, len: usize, stream: &Stream) -> Result<()> {
+        if off.checked_add(len).is_none_or(|e| e > self.len) {
+            bail!("DeviceBuffer::write_from_ptr_async {off}+{len} > {}", self.len);
         }
-        if src.is_empty() {
+        if len == 0 {
             return Ok(());
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(
-            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src.as_ptr() as *const c_void, src.len(), stream.raw()) },
+            sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()),
             "cuMemcpyHtoDAsync_v2",
         )
     }

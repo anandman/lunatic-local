@@ -1093,3 +1093,160 @@ fn qwen4_32gib_chunk_and_qsa_splitk_policies() {
     assert_eq!(default_qsa_split_k(128), 32);
     assert_eq!(default_qsa_split_k(170), 32);
 }
+
+#[test]
+fn qwen4_host_mmap_ple_matches_pread() -> Result<()> {
+    use cuda::qwen4::{PleMmapTable, PlePreadTable, Qwen4CudaConfig};
+    let tmp = tempfile::tempdir()?;
+
+    let write_ple_gguf = |path: &std::path::Path, ty_id: u32, row_elems: u64, n_rows: u64, raw: &[u8], scale: Option<f32>| {
+        const ALIGN: u64 = 32;
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let n_tensors: u64 = if scale.is_some() { 2 } else { 1 };
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&n_tensors.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        put_str(&mut buf, "per_layer_token_embd.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&row_elems.to_le_bytes());
+        buf.extend_from_slice(&n_rows.to_le_bytes());
+        buf.extend_from_slice(&ty_id.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        let off1 = (raw.len() as u64).div_ceil(ALIGN) * ALIGN;
+        if scale.is_some() {
+            put_str(&mut buf, "per_layer_token_embd.scale");
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&off1.to_le_bytes());
+        }
+        let pad = (ALIGN as usize - (buf.len() % ALIGN as usize)) % ALIGN as usize;
+        buf.resize(buf.len() + pad, 0);
+        let data_start = buf.len();
+        buf.extend_from_slice(raw);
+        if let Some(sc) = scale {
+            buf.resize(data_start + off1 as usize, 0);
+            buf.extend_from_slice(&sc.to_le_bytes());
+        }
+        std::fs::write(path, &buf).unwrap();
+    };
+
+    // Case 1: Q8_0 (ty_id = 8, block_elems = 32, block_bytes = 34), row_elems = 160 (5 blocks/row), n_rows = 256, scale = 1.25
+    {
+        let (row_elems, n_rows) = (160usize, 256usize);
+        let mut raw = Vec::with_capacity(n_rows * 5 * 34);
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for _ in 0..(n_rows * 5) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let d = half::f16::from_f32((((rng >> 40) & 0xFF) as f32 - 128.0) * 0.002);
+            raw.extend_from_slice(&d.to_bits().to_le_bytes());
+            for _ in 0..32 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                raw.push(((rng >> 56) as i8).clamp(-127, 127) as u8);
+            }
+        }
+        let path = tmp.path().join("ple_q8.gguf");
+        write_ple_gguf(&path, 8, row_elems as u64, n_rows as u64, &raw, Some(1.25));
+        let mut pread = PlePreadTable::open(&path, 1)?;
+        let mmap = PleMmapTable::open(&path)?;
+
+        for &m in &[1usize, 64usize] {
+            let rows: Vec<u32> = (0..(m * 8)).map(|i| ((i * 37 + 13) % n_rows) as u32).collect();
+            let mut out_pread = vec![0u16; rows.len() * row_elems];
+            let mut out_mmap = vec![0u16; rows.len() * row_elems];
+            pread.gather_into_bf16(&rows, &mut out_pread)?;
+            mmap.gather_into_bf16(&rows, &mut out_mmap)?;
+            assert_eq!(out_mmap, out_pread, "HostMmap Q8_0 PLE mismatch vs HostPread at m={m}");
+        }
+    }
+
+    // Case 2: IQ4_XS (ty_id = 23, block_elems = 256, block_bytes = 136), row_elems = 256, n_rows = 128, scale = None
+    {
+        let (row_elems, n_rows) = (256usize, 128usize);
+        let mut raw = Vec::with_capacity(n_rows * 136);
+        let mut rng = 0xfeed_face_cafe_babeu64;
+        for _ in 0..n_rows {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let d = half::f16::from_f32(0.05);
+            raw.extend_from_slice(&d.to_bits().to_le_bytes());
+            raw.extend_from_slice(&((rng >> 32) as u16).to_le_bytes());
+            for _ in 0..132 {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                raw.push((rng >> 56) as u8);
+            }
+        }
+        let path = tmp.path().join("ple_iq4xs.gguf");
+        write_ple_gguf(&path, 23, row_elems as u64, n_rows as u64, &raw, None);
+        let mut pread = PlePreadTable::open(&path, 1)?;
+        let mmap = PleMmapTable::open(&path)?;
+
+        for &m in &[1usize, 64usize] {
+            let rows: Vec<u32> = (0..(m * 8)).map(|i| ((i * 19 + 7) % n_rows) as u32).collect();
+            let mut out_pread = vec![0u16; rows.len() * row_elems];
+            let mut out_mmap = vec![0u16; rows.len() * row_elems];
+            pread.gather_into_bf16(&rows, &mut out_pread)?;
+            mmap.gather_into_bf16(&rows, &mut out_mmap)?;
+            assert_eq!(out_mmap, out_pread, "HostMmap IQ4_XS PLE mismatch vs HostPread at m={m}");
+        }
+    }
+
+    // Case 3: `ple_row_indices_into` matches `ple_row_indices` with zero heap allocation
+    let cfg = Qwen4CudaConfig {
+        n_embd: 2048,
+        block_count: 40,
+        nextn_layers: 0,
+        n_ff_exp: 512,
+        n_ff_shexp: 512,
+        n_expert: 256,
+        n_expert_used: 8,
+        expert_weights_scale: 1.0,
+        head_count: 16,
+        head_count_kv: 2,
+        head_dim: 256,
+        rms_eps: 1e-6,
+        rope_dims: 64,
+        rope_base: 10_000_000.0,
+        d_inner: 4096,
+        d_state: 128,
+        conv_kernel: 4,
+        n_group: 16,
+        dt_rank: 32,
+        hc_mult: 4,
+        hc_low_rank: 256,
+        idx_n_head: 4,
+        idx_head_dim: 128,
+        idx_top_k: 2048,
+        idx_kpool: 4,
+        is_recr: vec![true; 40],
+        compress_ratios: vec![4; 40],
+        ple_layer: Some(1),
+        ple_ngram_size: 3,
+        ple_heads_per_ngram: 4,
+        ple_n_heads: 8,
+        ple_head_dim: 160,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 248044,
+        ple_layer_multipliers: vec![1_000_003, 1_000_033, 1_000_037],
+        ple_head_offsets: (0..8).map(|i| i * 1000).collect(),
+        ple_head_vocab_sizes: vec![997; 8],
+        vocab_size: 248320,
+        ctx_len: 32768,
+    };
+    let mut out_buf = [0u32; 8];
+    for &(tok, prev) in &[
+        (42u32, &[][..]),
+        (99, &[42][..]),
+        (777, &[10, 42, 99][..]),
+        (5, &[248044, 99][..]),
+    ] {
+        let want = cfg.ple_row_indices(tok, prev);
+        cfg.ple_row_indices_into(tok, prev, &mut out_buf);
+        assert_eq!(out_buf.as_slice(), want.as_slice());
+    }
+    Ok(())
+}
