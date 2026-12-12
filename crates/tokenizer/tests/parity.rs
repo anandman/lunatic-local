@@ -129,3 +129,37 @@ fn hf_dir_decodes_non_ascii_added_tokens_without_panic() -> Result<()> {
     assert_eq!(tok.decode(&ids)?, "a🎉🚀<|end_message|>");
     Ok(())
 }
+
+#[test]
+fn hf_dir_supports_swift_qwen4_tokenizer_compat_layout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("tokenizer-compat"))?;
+    let tok_json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "vocab": { "hello": 0, "world": 1 },
+            "merges": []
+        },
+        "added_tokens": [
+            { "id": 2, "content": "<|im_start|>", "special": true },
+            { "id": 3, "content": "<|im_end|>", "special": true }
+        ]
+    });
+    std::fs::write(
+        dir.path().join("tokenizer-compat/tokenizer.json"),
+        serde_json::to_string(&tok_json)?,
+    )?;
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::to_string(&serde_json::json!({
+            "tokenizer_class": "Qwen4Tokenizer",
+            "eos_token": "<|im_end|>"
+        }))?,
+    )?;
+    let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+    assert!(tok.is_qwen4(), "tokenizer_config.json Qwen4Tokenizer must set is_qwen4()");
+    assert_eq!(tok.eos(), 3);
+    assert_eq!(tok.encode("<|im_start|>hello<|im_end|>")?, vec![2, 0, 3]);
+    Ok(())
+}
+

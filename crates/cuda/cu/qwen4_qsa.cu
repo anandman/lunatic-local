@@ -499,11 +499,12 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
     int n_sp = a.num_splits;
     int kh = (int)blockIdx.x / n_sp;
     int sp = (int)blockIdx.x % n_sp;
-    int qh = kh * gqa + wid;
-    if (qh >= nh) {
+    if (kh >= nkv) {
         lf_pdl_launch();
         return;
     }
+    int qh = kh * gqa + wid;
+    const bool active_q = (wid < gqa && qh < nh);
 
     int pos = a.batched ? a.d_pos[m] : ((a.d_pos ? a.d_pos[0] : a.start_pos) + m);
     int scnt = a.sel_counts ? a.sel_counts[m] : -1;
@@ -514,15 +515,17 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
     int k_beg = sp * chunk;
     int k_end = min(total_keys, k_beg + chunk);
 
-    float* lse_dst = a.split_lse + (((int64_t)m * nh + qh) * n_sp + sp) * 2;
-    float* acc_dst = a.split_acc + (((int64_t)m * nh + qh) * n_sp + sp) * hd;
+    float* lse_dst = active_q ? (a.split_lse + (((int64_t)m * nh + qh) * n_sp + sp) * 2) : nullptr;
+    float* acc_dst = active_q ? (a.split_acc + (((int64_t)m * nh + qh) * n_sp + sp) * hd) : nullptr;
 
     if (k_beg >= k_end) {
-        if (lane == 0) {
-            lse_dst[0] = -FLT_MAX;
-            lse_dst[1] = 0.f;
+        if (active_q) {
+            if (lane == 0) {
+                lse_dst[0] = -FLT_MAX;
+                lse_dst[1] = 0.f;
+            }
+            for (int u = 0; u < 8; ++u) acc_dst[lane * 8 + u] = 0.f;
         }
-        for (int u = 0; u < 8; ++u) acc_dst[lane * 8 + u] = 0.f;
         lf_pdl_launch();
         return;
     }
@@ -539,11 +542,13 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
 
     // Load Q[m, qh, lane*8 .. lane*8+7] * (1/sqrt(256)) into registers
     const float q_scale = rsqrtf((float)hd);
-    uint4 qu = __ldg((const uint4*)(a.q_in + ((int64_t)m * nh + qh) * hd + lane * 8));
-    const bf16_t* qb = (const bf16_t*)&qu;
-    float qr[8];
+    float qr[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (active_q) {
+        uint4 qu = __ldg((const uint4*)(a.q_in + ((int64_t)m * nh + qh) * hd + lane * 8));
+        const bf16_t* qb = (const bf16_t*)&qu;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) qr[j] = lf_bf(qb[j]) * q_scale;
+        for (int j = 0; j < 8; ++j) qr[j] = lf_bf(qb[j]) * q_scale;
+    }
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     float row_max = -FLT_MAX;
@@ -642,27 +647,29 @@ LF_KERNEL(q4_qsa_attend_splitk, Q4QsaAttendArgs) {
         }
     }
 
-    if (n_sp == 1) {
-        // Direct fused epilogue (zero split-k reduce launch when `num_splits == 1`!)
-        float inv_s = (row_sum > 0.f) ? (1.f / row_sum) : 0.f;
-        uint4 gu = __ldg((const uint4*)(a.gate_in + ((int64_t)m * nh + qh) * hd + lane * 8));
-        const bf16_t* gb = (const bf16_t*)&gu;
-        uint4 out_u;
-        bf16_t* ob = (bf16_t*)&out_u;
+    if (active_q) {
+        if (n_sp == 1) {
+            // Direct fused epilogue (zero split-k reduce launch when `num_splits == 1`!)
+            float inv_s = (row_sum > 0.f) ? (1.f / row_sum) : 0.f;
+            uint4 gu = __ldg((const uint4*)(a.gate_in + ((int64_t)m * nh + qh) * hd + lane * 8));
+            const bf16_t* gb = (const bf16_t*)&gu;
+            uint4 out_u;
+            bf16_t* ob = (bf16_t*)&out_u;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            ob[j] = lf_tobf((acc[j] * inv_s) * lf_sigmoid(lf_bf(gb[j])));
+            for (int j = 0; j < 8; ++j) {
+                ob[j] = lf_tobf((acc[j] * inv_s) * lf_sigmoid(lf_bf(gb[j])));
+            }
+            ((uint4*)(a.out_bf16 + ((int64_t)m * nh + qh) * hd))[lane] = out_u;
+        } else {
+            if (lane == 0) {
+                lse_dst[0] = row_max;
+                lse_dst[1] = row_sum;
+            }
+            float4 a0 = make_float4(acc[0], acc[1], acc[2], acc[3]);
+            float4 a1 = make_float4(acc[4], acc[5], acc[6], acc[7]);
+            ((float4*)acc_dst)[lane * 2 + 0] = a0;
+            ((float4*)acc_dst)[lane * 2 + 1] = a1;
         }
-        ((uint4*)(a.out_bf16 + ((int64_t)m * nh + qh) * hd))[lane] = out_u;
-    } else {
-        if (lane == 0) {
-            lse_dst[0] = row_max;
-            lse_dst[1] = row_sum;
-        }
-        float4 a0 = make_float4(acc[0], acc[1], acc[2], acc[3]);
-        float4 a1 = make_float4(acc[4], acc[5], acc[6], acc[7]);
-        ((float4*)acc_dst)[lane * 2 + 0] = a0;
-        ((float4*)acc_dst)[lane * 2 + 1] = a1;
     }
     lf_pdl_launch();
 }

@@ -280,8 +280,15 @@ impl Qwen4Config {
 }
 
 /// Resolve the sibling shard GGUF path holding `per_layer_token_embd.weight`
-/// across 2-shard (`-00002-of-00002.gguf`) and N-shard (`-0000k-of-0000N.gguf`) splits.
+/// across 2-shard (`-00002-of-00002.gguf`), N-shard (`-0000k-of-0000N.gguf`) splits,
+/// or an explicit `LUNATIC_PLE_PATH` override (`--ple <path>`, e.g. standalone `*.gguf_file`).
 pub fn default_ple_path(shard1: &Path) -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("LUNATIC_PLE_PATH") {
+        let trimmed = env_p.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
     for sib in gguf::sibling_split_shards(shard1) {
         if let Ok((_, tensors, _)) = Gguf::open_header_only(&sib) {
             if tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {

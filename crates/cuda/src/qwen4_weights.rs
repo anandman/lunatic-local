@@ -468,7 +468,7 @@ impl Qwen4Weights {
         } else {
             "lm_head.weight".to_string()
         };
-        let lm_bf16 = upload_bytes(ctx, st.get(&lm_name, Dtype::Bf16, &[cfg.vocab_size, h])?)?;
+        let lm_bf16 = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &lm_name, &[cfg.vocab_size, h])?)?;
         let lm_head = LinearWeight::from_bf16_maybe_fp8(ctx, stream, kernels, lm_bf16, cfg.vocab_size, h, use_fp8_lm_head)?;
 
         // Staging buffers for MoE repacking (`e * 2 * inter * (h/2)` = `256 * 1024 * 1024` = 256 MiB!)
@@ -602,10 +602,49 @@ impl Qwen4Weights {
             let mlp_hc = load_hc_weights(ctx, stream, kernels, &st, &format!("{p}.mlp_hyper_connection"), h, hc, lr, true, use_fp8_dense)?;
             let gate_w = upload_bytes(ctx, &read_bf16_tensor_bytes(&st, &format!("{p}.mlp.gate.weight"), &[e, h])?)?;
 
-            // Load routed experts (ModelOpt NVFP4 directly, or GPU-quantize FP8-128x128 / BF16 -> NVFP4!)
+            // Load routed experts:
+            //   1. Split ModelOpt NVFP4 (`{p}.mlp.experts.{ei}.{gate,up,down}_proj.weight`, U8)
+            //   2. Split FP8-128x128 / BF16 (`{p}.mlp.experts.{ei}.{gate,up,down}_proj.weight`, F8_E4M3 / BF16)
+            //   3. Fused 3D Transformers v5 (`{p}.mlp.experts.gate_up_proj` [E, 2*inter, H] +
+            //      `{p}.mlp.experts.down_proj` [E, H, inter], BF16 / F8_E4M3 / F32 — e.g. `ukisai/Swift-Qwen4-35B-A3B`
+            //      and official BF16 `Qwen/Qwen4-35B-A3B`)!
             let g0_name = format!("{p}.mlp.experts.0.gate_proj.weight");
-            let g0_info = st.info(&g0_name).with_context(|| format!("missing {g0_name}"))?;
-            let is_native_nvfp4 = g0_info.dtype == Dtype::U8;
+            let fused_gu_name = format!("{p}.mlp.experts.gate_up_proj");
+            let fused_dn_name = format!("{p}.mlp.experts.down_proj");
+            let is_fused_3d = st.info(&g0_name).is_none() && st.info(&fused_gu_name).is_some();
+
+            let (is_native_nvfp4, src_dtype) = if is_fused_3d {
+                let info = st.info(&fused_gu_name).unwrap();
+                ensure!(
+                    info.shape == [e, 2 * inter, h],
+                    "{fused_gu_name}: shape {:?} != expected [{e}, {}, {h}]",
+                    info.shape,
+                    2 * inter
+                );
+                let dinfo = st.info(&fused_dn_name).with_context(|| format!("missing {fused_dn_name}"))?;
+                ensure!(
+                    dinfo.shape == [e, h, inter],
+                    "{fused_dn_name}: shape {:?} != expected [{e}, {h}, {inter}]",
+                    dinfo.shape
+                );
+                ensure!(
+                    dinfo.dtype == info.dtype,
+                    "{fused_dn_name}: dtype {:?} != {fused_gu_name} dtype {:?}",
+                    dinfo.dtype,
+                    info.dtype
+                );
+                ensure!(
+                    matches!(info.dtype, Dtype::Bf16 | Dtype::F8E4M3 | Dtype::F32),
+                    "{fused_gu_name}: unsupported fused 3D expert dtype {:?}",
+                    info.dtype
+                );
+                (false, info.dtype)
+            } else {
+                let g0_info = st
+                    .info(&g0_name)
+                    .with_context(|| format!("missing {g0_name} (and no fused {fused_gu_name})"))?;
+                (g0_info.dtype == Dtype::U8, g0_info.dtype)
+            };
 
             if is_native_nvfp4 {
                 let row_w13_b = h / 2;
@@ -645,9 +684,10 @@ impl Qwen4Weights {
                     host_s2[ei * exp_s2_b..(ei + 1) * exp_s2_b].copy_from_slice(ds);
                 }
             } else {
-                // FP8-128x128 (`Qwen/Qwen4-35B-A3B-FP8`) or BF16 checkpoint: quantize on GPU -> NVFP4!
-                let is_fp8_w = g0_info.dtype == Dtype::F8E4M3;
-                let max_elem_bytes = (inter * h * if is_fp8_w { 1 } else { 2 }).max(h * inter * if is_fp8_w { 1 } else { 2 });
+                // FP8-128x128 (`Qwen/Qwen4-35B-A3B-FP8`) or BF16/F32 (split or fused 3D): quantize on GPU -> NVFP4!
+                let is_fp8_w = src_dtype == Dtype::F8E4M3;
+                let gpu_elem_bytes = if is_fp8_w { 1 } else { 2 };
+                let max_elem_bytes = (inter * h * gpu_elem_bytes).max(h * inter * gpu_elem_bytes);
                 if q_src_staging.is_none() {
                     q_src_staging = Some(DeviceBuffer::alloc(ctx, max_elem_bytes)?);
                     q_sc_staging = Some(DeviceBuffer::alloc(ctx, 4096)?);
@@ -673,7 +713,37 @@ impl Qwen4Weights {
                 let mut tmp_gs = vec![0u8; inter * row_s13_b];
                 let mut tmp_uw = vec![0u8; inter * row_w13_b];
                 let mut tmp_us = vec![0u8; inter * row_s13_b];
+                let mut tmp_f32_bf16 = Vec::<u8>::new();
                 let mut amax_f32_b = [0u8; 4];
+
+                // Pre-borrow fused 3D slices (zero-copy mmap!) when using Transformers v5 fused layout.
+                let fused_data = if is_fused_3d {
+                    let gu_raw = st.get(&fused_gu_name, src_dtype, &[e, 2 * inter, h])?;
+                    let dn_raw = st.get(&fused_dn_name, src_dtype, &[e, h, inter])?;
+                    let gu_sc = if is_fp8_w {
+                        let sname = format!("{p}.mlp.experts.gate_up_proj_scale_inv");
+                        let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
+                        let sraw = st.get(&sname, Dtype::F32, &sinfo.shape)?;
+                        Some((sraw, sinfo.shape.clone()))
+                    } else {
+                        None
+                    };
+                    let dn_sc = if is_fp8_w {
+                        let sname = format!("{p}.mlp.experts.down_proj_scale_inv");
+                        let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
+                        let sraw = st.get(&sname, Dtype::F32, &sinfo.shape)?;
+                        Some((sraw, sinfo.shape.clone()))
+                    } else {
+                        None
+                    };
+                    Some((gu_raw, dn_raw, gu_sc, dn_sc))
+                } else {
+                    None
+                };
+
+                let elem_src_b = src_dtype.size_bytes();
+                let gu_half_b = inter * h * elem_src_b;
+                let dn_exp_b = h * inter * elem_src_b;
 
                 for ei in 0..e {
                     let ep = format!("{p}.mlp.experts.{ei}");
@@ -682,19 +752,79 @@ impl Qwen4Weights {
                         ("up_proj", inter, h, false, false),
                         ("down_proj", h, inter, false, true),
                     ] {
-                        let wname = format!("{ep}.{proj}.weight");
-                        let raw_w = st.get(&wname, g0_info.dtype, &[rows_p, cols_p])?;
-                        src_d.write_async(0, raw_w, stream)?;
-                        let (sc_opt, sc_cols, blk_sz) = if is_fp8_w {
-                            let sname = format!("{ep}.{proj}.weight_scale_inv");
-                            let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
-                            let raw_s = st.get(&sname, Dtype::F32, &sinfo.shape)?;
-                            sc_d.write_async(0, raw_s, stream)?;
-                            let sc_c = *sinfo.shape.last().unwrap_or(&1);
-                            (Some(sc_d), sc_c, if sinfo.shape.len() == 2 { 128 } else { 0 })
+                        let (raw_w, sc_opt, sc_cols, blk_sz) = if let Some((gu_raw, dn_raw, ref gu_sc, ref dn_sc)) = fused_data {
+                            let w_slice = if is_down {
+                                &dn_raw[ei * dn_exp_b..(ei + 1) * dn_exp_b]
+                            } else if is_gate {
+                                let base = ei * 2 * gu_half_b;
+                                &gu_raw[base..base + gu_half_b]
+                            } else {
+                                let base = ei * 2 * gu_half_b + gu_half_b;
+                                &gu_raw[base..base + gu_half_b]
+                            };
+                            let (sc_opt, sc_cols, blk_sz) = if is_fp8_w {
+                                let (sraw, sshape) = if is_down {
+                                    dn_sc.as_ref().unwrap()
+                                } else {
+                                    gu_sc.as_ref().unwrap()
+                                };
+                                if sshape.len() == 3 && sshape[0] == e {
+                                    let exp_sc_elems = sshape[1] * sshape[2];
+                                    let exp_sc_b = exp_sc_elems * 4;
+                                    let (slice_s, blk) = if is_down {
+                                        (
+                                            &sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b],
+                                            if sshape[1] == 1 && sshape[2] == 1 && rows_p > 128 { 0 } else { 128 },
+                                        )
+                                    } else if sshape[1] >= 2 && sshape[1] % 2 == 0 {
+                                        let half_sc_b = exp_sc_b / 2;
+                                        let base = ei * exp_sc_b + if is_gate { 0 } else { half_sc_b };
+                                        (&sraw[base..base + half_sc_b], 128)
+                                    } else {
+                                        // Per-expert shared scalar scale `[E, 1, 1]`
+                                        (&sraw[ei * exp_sc_b..(ei + 1) * exp_sc_b], 0)
+                                    };
+                                    sc_d.write_async(0, slice_s, stream)?;
+                                    (Some(sc_d), sshape[2], blk)
+                                } else if sshape[0] == e {
+                                    let s_off = ei * 4;
+                                    sc_d.write_async(0, &sraw[s_off..s_off + 4], stream)?;
+                                    (Some(sc_d), 1, 0)
+                                } else {
+                                    sc_d.write_async(0, &sraw[..4], stream)?;
+                                    (Some(sc_d), 1, 0)
+                                }
+                            } else {
+                                (None, 1, 0)
+                            };
+                            (w_slice, sc_opt, sc_cols, blk_sz)
                         } else {
-                            (None, 1, 0)
+                            let wname = format!("{ep}.{proj}.weight");
+                            let raw_w = st.get(&wname, src_dtype, &[rows_p, cols_p])?;
+                            let (sc_opt, sc_cols, blk_sz) = if is_fp8_w {
+                                let sname = format!("{ep}.{proj}.weight_scale_inv");
+                                let sinfo = st.info(&sname).with_context(|| format!("missing {sname}"))?;
+                                let raw_s = st.get(&sname, Dtype::F32, &sinfo.shape)?;
+                                sc_d.write_async(0, raw_s, stream)?;
+                                let sc_c = *sinfo.shape.last().unwrap_or(&1);
+                                (Some(sc_d), sc_c, if sinfo.shape.len() == 2 { 128 } else { 0 })
+                            } else {
+                                (None, 1, 0)
+                            };
+                            (raw_w, sc_opt, sc_cols, blk_sz)
                         };
+
+                        if src_dtype == Dtype::F32 {
+                            tmp_f32_bf16.clear();
+                            tmp_f32_bf16.reserve(raw_w.len() / 2);
+                            for c in raw_w.chunks_exact(4) {
+                                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                                tmp_f32_bf16.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                            }
+                            src_d.write_async(0, &tmp_f32_bf16, stream)?;
+                        } else {
+                            src_d.write_async(0, raw_w, stream)?;
+                        }
                         quant_matrix_to_nvfp4_gpu(
                             stream,
                             kernels,

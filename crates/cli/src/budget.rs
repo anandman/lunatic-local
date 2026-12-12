@@ -130,6 +130,29 @@ pub fn should_auto_vram_ple_tp1_gib(limit_gib: f64, trunk_bytes: u64, ple_file_b
     usable_bytes >= req
 }
 
+/// Mirrors `cuda::qwen4::should_auto_vram_ple_tp2` against a per-card GiB VRAM limit.
+pub fn should_auto_vram_ple_tp2_gib(
+    limit_gib: f64,
+    sharded_trunk_bytes: u64,
+    replicated_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx: u32,
+) -> bool {
+    if limit_gib < 18.0 || ple_file_bytes == 0 {
+        return false;
+    }
+    const GIB: f64 = 1_073_741_824.0;
+    const GIB_U64: u64 = 1u64 << 30;
+    let usable_bytes = ((limit_gib - 0.6).max(0.0) * GIB) as u64;
+    let req = sharded_trunk_bytes
+        .div_ceil(2)
+        .saturating_add(replicated_trunk_bytes)
+        .saturating_add(ple_file_bytes.div_ceil(2))
+        .saturating_add((ctx as u64).saturating_mul(14_336))
+        .saturating_add(2 * GIB_U64);
+    usable_bytes >= req
+}
+
 /// Accurate **per-card** GPU memory budget for any supported GGUF across `tp ∈ {1, 2}` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
 pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -> Result<Budget> {
     let tp_f = tp.max(1) as f64;
@@ -170,7 +193,7 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
                 replicated_weights += t.nbytes;
             }
         }
-        // Account for VRAM shard-2 PLE at TP=2 (~5.76 GiB/card) and TP=1 on 48+ GiB cards (~11.52 GiB).
+        // Account for VRAM shard-2 PLE at TP=2 (when sharded trunk + half-PLE + KV fits!) and TP=1 on 48+ GiB cards.
         let ple_env = std::env::var("LUNATIC_PLE_MODE").ok();
         let ple_mode = ple_env.as_deref();
         let ple_vram_bytes = if ple_mode == Some("cpu") || ple_mode == Some("pread") || ple_mode == Some("0") {
@@ -181,7 +204,13 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
                 .map(|m| {
                     let force_gpu = matches!(ple_mode, Some("gpu") | Some("vram") | Some("1"));
                     if tp >= 2 {
-                        m.len() / tp as u64
+                        if force_gpu
+                            || should_auto_vram_ple_tp2_gib(limit_gib, sharded_weights, replicated_weights, m.len(), ctx)
+                        {
+                            m.len() / tp as u64
+                        } else {
+                            0
+                        }
                     } else if force_gpu
                         || should_auto_vram_ple_tp1_gib(limit_gib, sharded_weights + replicated_weights, m.len(), ctx)
                     {
