@@ -2800,7 +2800,7 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_state_norm_gate_m1", &self.lcfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, 1), &mut ga)?;
                     }
                 } else {
-                    let use_chunk_tc = m >= 16 && ds == 128;
+                    let use_chunk_tc = m >= 16 && ds == 128 && self.sm.has_imma_s8();
                     unsafe {
                         if use_chunk_tc {
                             self.kernels.launch("q4_gdn_conv_silu_par", &LaunchConfig::new([conv_dim.div_ceil(256), (m as u32).div_ceil(16), 1], [256, 1, 1], &self.stream), &mut ga)?;

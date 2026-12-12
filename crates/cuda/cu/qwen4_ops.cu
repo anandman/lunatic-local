@@ -2917,7 +2917,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_sparse_prefill_tc(co
             int q = wid * 2 + sub;
             float v = s_sc[q][lane];
             float tile_m = lf_warp_max(v);
-            float old_m = s_rmax[q];
+            float old_m = __shfl_sync(0xffffffffu, (lane == 0) ? s_rmax[q] : 0.f, 0);
             float new_m = fmaxf(old_m, tile_m);
             float al = (old_m > -1e30f && new_m > -1e30f) ? expf(old_m - new_m) : 0.f;
             float w = ((uint32_t)lane < cnt && new_m > -1e30f) ? expf(v - new_m) : 0.f;

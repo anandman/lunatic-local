@@ -702,7 +702,7 @@ impl Qwen4Cuda {
         // 1. `lo_inj_f32 = W_down_inject @ xn_hc`
         // Split-K=8 Hardware FP8->F16 Tensor-Core `q4_hc_down_splitk_fp8` for `1 <= m <= 16, hc_dim == 8192`:
         // Launches `17 * 8 = 136` CTAs (vs 17 CTAs in `ink2_rows_gemm_nt128_1`), cutting 81 `hc_down` calls by ~3X!
-        let split_k = if m == 1 && env_flag("Q4_HC_DOWN_M1") && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
+        let split_k = if m == 1 && !env_flag("Q4_NO_HC_DOWN_M1") && hc_dim == 8192 && !env_flag("Q4_NO_HC_DOWN_SK") {
             if let Some((wd_codes, wd_scales)) = hc_w.down_inject.fp8_ptrs() {
                 let mut da = Q4HcMixArgs {
                     xn_bf16: self.scratch.xn_hc.ptr(),

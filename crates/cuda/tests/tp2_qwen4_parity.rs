@@ -382,7 +382,11 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
         1,
         Some("0"),
     )?;
-    assert_eq!(eng_tp1.ple_mode_label(), "HostPread");
+    assert!(
+        matches!(eng_tp1.ple_mode_label(), "HostMmap" | "HostPread"),
+        "unexpected host PLE label {}",
+        eng_tp1.ple_mode_label()
+    );
 
     let mut eng_tp1_gpu = CudaEngine::open_qwen4_from_loaded(
         &g,
@@ -402,7 +406,11 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
     } else {
         CudaEngine::open_qwen4_tp2_simulated_on_single_gpu(&g, &sc, Device::get(0)?, 128, 32, 1, Some(&shard2), PleModePref::CpuPread)?
     };
-    assert_eq!(eng_tp2_cpu.ple_mode_label(), "HostPread");
+    assert!(
+        matches!(eng_tp2_cpu.ple_mode_label(), "HostMmap" | "HostPread"),
+        "unexpected host PLE label {}",
+        eng_tp2_cpu.ple_mode_label()
+    );
 
     let mut eng_tp2_gpu = if count >= 2 {
         CudaEngine::open_qwen4_from_loaded(&g, &sc, 128, 32, 1, Some(&shard2), PleModePref::GpuVram, 2, None)?

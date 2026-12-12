@@ -616,7 +616,7 @@ impl QscLinear {
         mut la: QscLinearArgs,
         splitk_scratch: Option<(u64, usize)>,
     ) -> Result<bool> {
-        if m < 9 {
+        if m < 9 || !kernels.sm.has_imma_s8() {
             return Ok(false);
         }
         let clamp_sk = |raw_sk: u32| -> (u32, u64) {
@@ -887,7 +887,7 @@ impl QscLinear {
                 }
             }
             // Swap-AB `IMMA.16832` verify kernel for `5 <= m <= 8` (`256 <= rows <= 65536`, deterministic `split_k=1`!)
-            if m >= 5 && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
+            if m >= 5 && kernels.sm.has_imma_s8() && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
                 let km8 = match self.canonical {
                     Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
                     Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
@@ -1486,23 +1486,24 @@ impl QscMoeExperts {
             let grid_batches = total_pairs.clamp(32, 256) as u32;
             let g13 = [grid_batches, (self.inter as u32).div_ceil(32), 1];
             let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
-            let use_hmma = x_bf16_ptr != 0;
+            let use_hmma = x_bf16_ptr != 0 && kernels.sm.has_imma_s8();
+            let has_imma32 = kernels.sm.has_imma_s8();
             let k13 = if sep_w3 {
                 "qsc_moe_w13_act_imma"
             } else {
                 match self.w13_canonical {
-                    Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma32",
-                    Canonical::Q4K if (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_imma32",
-                    Canonical::Q5K if (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_imma32",
+                    Canonical::Iq4Xs if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma32",
+                    Canonical::Q4K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_imma32",
+                    Canonical::Q5K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_imma32",
                     Canonical::Nvfp4 if use_hmma && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
                     _ => "qsc_moe_w13_act_imma",
                 }
             };
             let k2 = match self.w2_canonical {
-                Canonical::Iq4Xs if (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_imma32",
-                Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma32",
-                Canonical::Q5K if (self.inter & 255) == 0 => "qsc_moe_w2_q5k_imma32",
+                Canonical::Iq4Xs if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_imma32",
+                Canonical::Q4K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma32",
+                Canonical::Q5K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q5k_imma32",
                 Canonical::Nvfp4 if use_hmma && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
