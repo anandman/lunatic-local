@@ -373,27 +373,39 @@ LF_KERNEL(q4_hc_combine_norm_q8, Q4HcArgs) {
     }
 }
 
-// MTP input prep (`blk.40 nextn`): `RMSNorm(tok_emb, enorm) || RMSNorm(res_hc[s], hnorm[s])` -> `[hc, 2 * n_embd]` BF16 + `Q8_1_16`.
-// `sub_in` = `const float* tok_emb [n_embd]` (or `const bf16_t*` when `flags & 1`), `res_hc` = `const float* [hc, n_embd]`,
+// MTP input prep (`blk.40 nextn`): `RMSNorm(tok_emb, enorm) || RMSNorm(res_hc[s], hnorm[s])` -> `[M * hc, 2 * n_embd]` BF16 + `Q8_1_16`.
+// - `flags & 2 == 0` (`M = 1` legacy): `sub_in` = `const float*` (or `const bf16_t*` when `flags & 1`) `tok_emb [n_embd]`,
+//   `res_hc` = `const float* [hc, n_embd]`.
+// - `flags & 2 != 0` (batched `grid = [hc, M, 1]`): reads `tok_emb` directly from `embed_w[tokens[mi]]` and `h_in` from
+//   `sub_in [hc, n_embd]` when `mi == 0` or `res_hc[(mi - 1) * hc + s]` when `mi >= 1`!
 // `norm_w` = `[enorm(n_embd) | hnorm(hc * n_embd)]`.
-// `grid = [hc, 1, 1], block = [256, 1, 1]`.
 LF_KERNEL(q4_mtp_prep_q8, Q4HcArgs) {
     __shared__ float s_re[8];
     __shared__ float s_rh[8];
     int s = (int)blockIdx.x;
-    if (s >= a.hc) return;
+    int mi = (int)blockIdx.y;
+    int m_tot = (a.m > 0) ? a.m : 1;
+    if (s >= a.hc || mi >= m_tot) return;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
     int n = a.n_embd;
     int64_t sbase = (int64_t)s * n;
-    bool emb_bf16 = (a.flags & 1) != 0;
+    bool batched = (a.flags & 2) != 0;
+    bool emb_bf16 = batched || ((a.flags & 1) != 0);
+    const bf16_t* emb_bf_row = batched
+        ? (a.embed_w + (int64_t)a.tokens[mi] * n)
+        : (const bf16_t*)a.sub_in;
+    const float* emb_f_row = (const float*)a.sub_in;
+    const float* h_row = batched
+        ? ((mi == 0) ? (((const float*)a.sub_in) + sbase) : (a.res_hc + ((int64_t)(mi - 1) * a.hc + s) * n))
+        : (a.res_hc + sbase);
 
     float sse = 0.f, ssh = 0.f;
     for (int i = tid; i < n; i += 256) {
-        float ev = emb_bf16 ? lf_bf(((const bf16_t*)a.sub_in)[i]) : ((const float*)a.sub_in)[i];
-        float hv = a.res_hc[sbase + i];
+        float ev = emb_bf16 ? lf_bf(emb_bf_row[i]) : emb_f_row[i];
+        float hv = h_row[i];
         sse = fmaf(ev, ev, sse);
         ssh = fmaf(hv, hv, ssh);
     }
@@ -407,13 +419,14 @@ LF_KERNEL(q4_mtp_prep_q8, Q4HcArgs) {
     float sch = rsqrtf(lf_warp_sum(th) / (float)n + a.eps);
 
     int n_blk32 = n >> 5;
-    int64_t out_row_base = (int64_t)s * (2 * n);
-    int64_t ds_row_base = (int64_t)s * (n >> 3);
+    int64_t row_idx = (int64_t)mi * a.hc + s;
+    int64_t out_row_base = row_idx * (2 * n);
+    int64_t ds_row_base = row_idx * (n >> 3);
     for (int b32 = wid; b32 < n_blk32; b32 += 8) {
         int i = b32 * 32 + lane;
-        float ev = emb_bf16 ? lf_bf(((const bf16_t*)a.sub_in)[i]) : ((const float*)a.sub_in)[i];
+        float ev = emb_bf16 ? lf_bf(emb_bf_row[i]) : emb_f_row[i];
         float ye = ev * sce * a.norm_w[i];
-        float yh = a.res_hc[sbase + i] * sch * a.norm_w[n + sbase + i];
+        float yh = h_row[i] * sch * a.norm_w[n + sbase + i];
         q4_warp_store_bf16_q8(ye, out_row_base + b32 * 32, ds_row_base + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
         q4_warp_store_bf16_q8(yh, out_row_base + n + b32 * 32, ds_row_base + (n >> 4) + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
     }

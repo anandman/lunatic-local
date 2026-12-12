@@ -1355,6 +1355,7 @@ impl QscMoeExperts {
             match self.w13_canonical {
                 Canonical::Nvfp4 => Some("qsc_moe_w13_nvfp4_m1"),
                 Canonical::Iq4Xs => Some("qsc_moe_w13_iq4xs_m1"),
+                Canonical::Iq4Nl => Some("qsc_moe_w13_iq4nl_m1"),
                 Canonical::Q4K => Some("qsc_moe_w13_q4k_m1"),
                 Canonical::Q5K => Some("qsc_moe_w13_q5k_m1"),
                 _ => None,
@@ -1363,6 +1364,7 @@ impl QscMoeExperts {
         let m1_k2 = match self.w2_canonical {
             Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
             Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
+            Canonical::Iq4Nl => Some("qsc_moe_w2_iq4nl_m1"),
             Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
             Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
             _ => None,
@@ -1391,12 +1393,16 @@ impl QscMoeExperts {
             } else {
                 match self.w13_canonical {
                     Canonical::Iq4Xs => "qsc_moe_w13_iq4xs_dp4a",
+                    Canonical::Iq4Nl => "qsc_moe_w13_iq4nl_dp4a",
+                    Canonical::Q4K => "qsc_moe_w13_q4k_dp4a",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
                     Canonical::Q5K => "qsc_moe_w13_q5k_dp4a",
                     _ => "qsc_moe_w13_act_dp4a",
                 }
             };
             let k2 = match self.w2_canonical {
+                Canonical::Iq4Xs => "qsc_moe_w2_iq4xs_dp4a",
+                Canonical::Iq4Nl => "qsc_moe_w2_iq4nl_dp4a",
                 Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",

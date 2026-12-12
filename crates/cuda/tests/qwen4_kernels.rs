@@ -768,3 +768,110 @@ fn qwen4_qsa_idx_topk_deterministic_ties_and_sorted() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qwen4_batched_mtp_prefill_matches_serial_m1() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let (m, hc, n, vocab) = (7usize, 4usize, 64usize, 32usize);
+    let toks: Vec<i32> = (0..m).map(|i| ((i * 5 + 3) % vocab) as i32).collect();
+    let emb_bf16: Vec<u16> = (0..vocab * n)
+        .map(|i| bf16::from_f32(((i as f32) * 0.11).sin() * 0.9).to_bits())
+        .collect();
+    let h_prev: Vec<f32> = (0..hc * n).map(|i| ((i as f32) * 0.07).cos() * 0.8).collect();
+    let res_hc: Vec<f32> = (0..m * hc * n).map(|i| ((i as f32) * 0.13).sin() * 1.1).collect();
+    let enorm_hnorm: Vec<f32> = (0..(1 + hc) * n).map(|i| 0.7 + 0.4 * ((i as f32) * 0.05).cos()).collect();
+
+    let d_toks = DeviceBuffer::alloc(&ctx, m * 4)?;
+    d_toks.write(0, bytemuck::cast_slice(&toks))?;
+    let d_emb = DeviceBuffer::alloc(&ctx, emb_bf16.len() * 2)?;
+    d_emb.write(0, bytemuck::cast_slice(&emb_bf16))?;
+    let d_hprev = DeviceBuffer::alloc(&ctx, h_prev.len() * 4)?;
+    d_hprev.write(0, bytemuck::cast_slice(&h_prev))?;
+    let d_res = DeviceBuffer::alloc(&ctx, res_hc.len() * 4)?;
+    d_res.write(0, bytemuck::cast_slice(&res_hc))?;
+    let d_nw = DeviceBuffer::alloc(&ctx, enorm_hnorm.len() * 4)?;
+    d_nw.write(0, bytemuck::cast_slice(&enorm_hnorm))?;
+
+    let eh_elems = m * hc * 2 * n;
+    let d_b_bf16 = DeviceBuffer::alloc(&ctx, eh_elems * 2)?;
+    let d_b_q8 = DeviceBuffer::alloc(&ctx, eh_elems)?;
+    let d_b_ds = DeviceBuffer::alloc(&ctx, (eh_elems / 16) * 8)?;
+
+    let mut mp_batched = Q4HcArgs {
+        tokens: d_toks.ptr(),
+        embed_w: d_emb.ptr(),
+        res_hc: d_res.ptr(),
+        sub_in: d_hprev.ptr(),
+        norm_w: d_nw.ptr(),
+        out_bf16: d_b_bf16.ptr(),
+        out_q8: d_b_q8.ptr(),
+        out_ds: d_b_ds.ptr(),
+        m: m as i32,
+        n_embd: n as i32,
+        hc: hc as i32,
+        flags: 2, // batched MTP prep
+        eps: 1e-6,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch("q4_mtp_prep_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &stream), &mut mp_batched)?;
+    }
+    stream.synchronize()?;
+    let mut got_bf16 = vec![0u16; eh_elems];
+    let mut got_q8 = vec![0i8; eh_elems];
+    d_b_bf16.read(0, bytemuck::cast_slice_mut(&mut got_bf16))?;
+    d_b_q8.read(0, bytemuck::cast_slice_mut(&mut got_q8))?;
+
+    // Compare bit-for-bit against serial M=1 (`q4_embed_broadcast_hc` + `q4_mtp_prep_q8` flags=0)
+    let d_tok1 = DeviceBuffer::alloc(&ctx, 4)?;
+    let d_te = DeviceBuffer::alloc(&ctx, n * 4)?;
+    let d_s_bf16 = DeviceBuffer::alloc(&ctx, hc * 2 * n * 2)?;
+    let d_s_q8 = DeviceBuffer::alloc(&ctx, hc * 2 * n)?;
+    let d_s_ds = DeviceBuffer::alloc(&ctx, (hc * 2 * n / 16) * 8)?;
+    for mi in 0..m {
+        d_tok1.write(0, &toks[mi].to_le_bytes())?;
+        let mut emb = Q4HcArgs {
+            tokens: d_tok1.ptr(),
+            embed_w: d_emb.ptr(),
+            out_f32: d_te.ptr(),
+            m: 1,
+            n_embd: n as i32,
+            hc: hc as i32,
+            ..Default::default()
+        };
+        let h_ptr = if mi == 0 {
+            d_hprev.ptr()
+        } else {
+            d_res.ptr() + ((mi - 1) * hc * n * 4) as u64
+        };
+        let mut mp1 = Q4HcArgs {
+            res_hc: h_ptr,
+            sub_in: d_te.ptr(),
+            norm_w: d_nw.ptr(),
+            out_bf16: d_s_bf16.ptr(),
+            out_q8: d_s_q8.ptr(),
+            out_ds: d_s_ds.ptr(),
+            m: 1,
+            n_embd: n as i32,
+            hc: hc as i32,
+            flags: 0,
+            eps: 1e-6,
+            ..Default::default()
+        };
+        unsafe {
+            kernels.launch("q4_embed_broadcast_hc", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut emb)?;
+            kernels.launch("q4_mtp_prep_q8", &LaunchConfig::new([hc as u32, 1, 1], [256, 1, 1], &stream), &mut mp1)?;
+        }
+        stream.synchronize()?;
+        let mut ref_bf16 = vec![0u16; hc * 2 * n];
+        let mut ref_q8 = vec![0i8; hc * 2 * n];
+        d_s_bf16.read(0, bytemuck::cast_slice_mut(&mut ref_bf16))?;
+        d_s_q8.read(0, bytemuck::cast_slice_mut(&mut ref_q8))?;
+        let off = mi * hc * 2 * n;
+        assert_eq!(&got_bf16[off..off + hc * 2 * n], &ref_bf16[..], "batched MTP prep bf16 mismatch at mi={mi}");
+        assert_eq!(&got_q8[off..off + hc * 2 * n], &ref_q8[..], "batched MTP prep q8 mismatch at mi={mi}");
+    }
+    Ok(())
+}

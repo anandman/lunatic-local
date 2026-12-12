@@ -3351,6 +3351,115 @@ impl Qwen4Cuda {
         }
     }
 
+    /// Batched `blk.40` MTP KV prefill for a trunk chunk `slice[0..take]` at `pos0`, replacing
+    /// `take` sequential `M=1` graph launches with sub-batched (`sub_m <= 256`) Tensor-Core passes.
+    /// Aliases idle GDN buffers (`d_delta_out` for `mtp_hc_out`, `d_qkvz` for `mtp_eh_{bf16,q8,ds}`)
+    /// so zero extra VRAM is allocated and `d_exp_partials` stays conflict-free for Split-K!
+    fn run_mtp_kv_prefill(&mut self, slice: &[u32], pos0: usize) -> Result<()> {
+        let take = slice.len();
+        if take == 0 {
+            return Ok(());
+        }
+        let e = self.full_cfg.n_embd as usize;
+        let hc = self.full_cfg.hc_mult as usize;
+        let hc_dim = self.full_cfg.hc_dim() as usize;
+        let full_nkv = self.full_cfg.head_count_kv as usize;
+        let hd = self.full_cfg.head_dim as usize;
+
+        let cap_hc_out = self.scratch.d_delta_out.len() / (hc_dim * 4).max(1);
+        let eh_row_bytes = align256(hc * 2 * e * 2) + align256(hc * 2 * e) + align256(hc * (2 * e / 16).max(1) * 8);
+        let cap_eh = self.scratch.d_qkvz.len() / eh_row_bytes.max(1);
+        let cap_kv = self.scratch.d_k_in.len() / (full_nkv * hd * 4).max(1);
+        let sub_m = cap_hc_out.min(cap_eh).min(cap_kv).min(256);
+
+        if sub_m < 2 || take < 2 {
+            for (mi, &tok) in slice.iter().enumerate() {
+                if mi > 0 {
+                    self.copy_res_slot_to_mtp_h(mi - 1)?;
+                }
+                self.run_mtp_step(tok, pos0 + mi, true)?;
+            }
+            return Ok(());
+        }
+
+        let mtp = self.weights.mtp.as_ref().context("MTP not loaded")?;
+        let mtp_kv = self.d_mtp_kv_cache.as_ref().context("MTP KV missing")?;
+        let mut sub_off = 0usize;
+        while sub_off < take {
+            let cur_m = (take - sub_off).min(sub_m);
+            let frame = [(pos0 + sub_off) as u32, 0u32, 1u32, 0u32];
+            self.scratch.d_mtp_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+
+            let eh_bf_bytes = align256(cur_m * hc * 2 * e * 2);
+            let eh_q8_bytes = align256(cur_m * hc * 2 * e);
+            let eh_bf_ptr = self.scratch.d_qkvz.ptr();
+            let eh_q8_ptr = eh_bf_ptr + eh_bf_bytes as u64;
+            let eh_ds_ptr = eh_q8_ptr + eh_q8_bytes as u64;
+            let hc_out_ptr = self.scratch.d_delta_out.ptr();
+
+            let h_prev_ptr = if sub_off == 0 {
+                self.scratch.d_mtp_h_in.ptr()
+            } else {
+                self.scratch.d_res_hc.ptr() + ((sub_off - 1) * hc_dim * 4) as u64
+            };
+            let res_slice_ptr = self.scratch.d_res_hc.ptr() + (sub_off * hc_dim * 4) as u64;
+            let tok_slice_ptr = self.scratch.d_tokens.ptr() + (sub_off * 4) as u64;
+
+            let mut mp = Q4HcArgs {
+                tokens: tok_slice_ptr,
+                embed_w: self.weights.embed_w.ptr(),
+                res_hc: res_slice_ptr,
+                sub_in: h_prev_ptr,
+                norm_w: mtp.enorm_hnorm.ptr(),
+                out_bf16: eh_bf_ptr,
+                out_q8: eh_q8_ptr,
+                out_ds: eh_ds_ptr,
+                m: cur_m as i32,
+                n_embd: e as i32,
+                hc: hc as i32,
+                flags: 2, // batched MTP prep
+                eps: self.full_cfg.rms_eps,
+                ..Default::default()
+            };
+            unsafe {
+                self.kernels.launch(
+                    "q4_mtp_prep_q8",
+                    &LaunchConfig::new([hc as u32, cur_m as u32, 1], [256, 1, 1], &self.stream),
+                    &mut mp,
+                )?;
+            }
+
+            mtp.w_eh_proj.launch_prequant_ex(
+                &self.kernels,
+                &self.stream,
+                eh_bf_ptr,
+                eh_q8_ptr,
+                eh_ds_ptr,
+                hc_out_ptr,
+                cur_m * hc,
+                1,
+                0.0,
+                0,
+                self.splitk_scratch(),
+            )?;
+
+            self.launch_block(
+                self.full_cfg.n_layer() as usize,
+                &mtp.block,
+                cur_m,
+                hc_out_ptr,
+                self.scratch.d_mtp_frame.ptr(),
+                &self.full_cfg,
+                mtp_kv.ptr(),
+                0,
+                true,
+                false,
+            )?;
+            sub_off += cur_m;
+        }
+        Ok(())
+    }
+
     /// Chunked prefill of `prompt` tokens (up to `self.chunk` tokens/pass), returning greedy next token.
     pub fn prefill(&mut self, prompt: &[u32], with_mtp: bool) -> Result<u32> {
         ensure!(!prompt.is_empty(), "empty prompt");
@@ -3370,13 +3479,8 @@ impl Qwen4Cuda {
             self.stage_trunk_inputs(slice, pos, false)?;
             self.launch_trunk_body(take, usize::from(is_last))?;
             if with_mtp && self.has_mtp {
-                // Keep MTP KV synchronized across prompt tokens
-                for (mi, &tok) in slice.iter().enumerate() {
-                    if mi > 0 {
-                        self.copy_res_slot_to_mtp_h(mi - 1)?;
-                    }
-                    self.run_mtp_step(tok, pos + mi, true)?;
-                }
+                // Keep MTP KV synchronized across prompt tokens via batched `blk.40` TC passes
+                self.run_mtp_kv_prefill(slice, pos)?;
                 self.copy_res_slot_to_mtp_h(take - 1)?;
                 self.record_kv_written(pos, slice, true);
             } else {

@@ -977,3 +977,167 @@ fn qsc_splitk_deterministic_and_scratch_clamp() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qsc_moe_m2_iq4xs_and_iq4nl_cubins_are_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf) = tbl
+            .iter()
+            .find(|&&(stem, _)| stem == "qsc_gemv")
+            .unwrap_or_else(|| panic!("missing qsc_gemv in {arch}"));
+        let syms = cuda::runtime::kernel_names_from_elf(elf)?;
+        for expected in [
+            "qsc_moe_w2_iq4xs_dp4a",
+            "qsc_moe_w13_q4k_dp4a",
+            "qsc_moe_w13_iq4nl_m1",
+            "qsc_moe_w2_iq4nl_m1",
+            "qsc_moe_w13_iq4nl_dp4a",
+            "qsc_moe_w2_iq4nl_dp4a",
+        ] {
+            assert!(syms.iter().any(|s| s == expected), "{arch} qsc_gemv missing {expected}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_moe_m2_iq4xs_and_iq4nl_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    use cuda::qsc_cuda::QscMoeExperts;
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let (hidden, inter, n_exp, top_k) = (256usize, 256usize, 4usize, 2usize);
+    let tmp = tempfile::tempdir()?;
+    for (ci, &(c13, c2)) in [
+        (Canonical::Iq4Xs, Canonical::Iq4Xs),
+        (Canonical::Q4K, Canonical::Iq4Xs),
+        (Canonical::Iq4Nl, Canonical::Iq4Nl),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let g_b = finite_quant_blocks(c13, n_exp * inter * hidden / c13.block_elems() as usize, 100 + ci as u64);
+        let u_b = finite_quant_blocks(c13, n_exp * inter * hidden / c13.block_elems() as usize, 200 + ci as u64);
+        let d_b = finite_quant_blocks(c2, n_exp * hidden * inter / c2.block_elems() as usize, 300 + ci as u64);
+        let dims_gu = [hidden as u64, inter as u64, n_exp as u64];
+        let dims_dn = [inter as u64, hidden as u64, n_exp as u64];
+        let gp = tmp.path().join(format!("m2_moe_{ci}.gguf"));
+        let sp = tmp.path().join(format!("m2_moe_{ci}.qsc"));
+        make_gguf(
+            &gp,
+            &[
+                ("g.weight", &dims_gu[..], ggml_type_id(c13), g_b),
+                ("u.weight", &dims_gu[..], ggml_type_id(c13), u_b),
+                ("d.weight", &dims_dn[..], ggml_type_id(c2), d_b),
+            ],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let eg = sc.tensor("g.weight").unwrap();
+        let eu = sc.tensor("u.weight").unwrap();
+        let ed = sc.tensor("d.weight").unwrap();
+        let exps = QscMoeExperts::upload_split_gate_up(
+            &ctx, &sc, "g.weight", "u.weight", None, None, "d.weight", None, n_exp, inter, hidden, 0, 1, false,
+        )?;
+        for &tokens in &[1usize, 2usize] {
+            let total_pairs = tokens * top_k;
+            let mut x_bf16 = Vec::with_capacity(tokens * hidden * 2);
+            let mut x_f32 = Vec::with_capacity(tokens);
+            for t in 0..tokens {
+                let mut row = Vec::with_capacity(hidden);
+                for h_i in 0..hidden {
+                    let bf = bf16::from_f32((((t * 43 + h_i) as f32) * 0.09).sin() * 0.8);
+                    x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                    row.push(bf.to_f32());
+                }
+                x_f32.push(row);
+            }
+            let mut buckets = vec![Vec::<i32>::new(); n_exp];
+            let mut pair_exp = vec![0usize; total_pairs];
+            let mut weights = vec![0.0f32; total_pairs];
+            for t in 0..tokens {
+                for k in 0..top_k {
+                    let pid = t * top_k + k;
+                    let eid = (t + k) % n_exp;
+                    pair_exp[pid] = eid;
+                    weights[pid] = if k == 0 { 0.65 } else { 0.35 };
+                    buckets[eid].push(pid as i32);
+                }
+            }
+            let mut offsets = vec![0i32; n_exp + 1 + top_k];
+            let mut dst2src = Vec::with_capacity(total_pairs);
+            for e in 0..n_exp {
+                offsets[e] = dst2src.len() as i32;
+                dst2src.extend_from_slice(&buckets[e]);
+            }
+            offsets[n_exp] = dst2src.len() as i32;
+            if tokens == 1 {
+                for k in 0..top_k {
+                    offsets[n_exp + 1 + k] = pair_exp[k] as i32;
+                }
+            }
+            let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+            d_x.write(0, &x_bf16)?;
+            let d_xq = DeviceBuffer::alloc(&ctx, tokens * hidden)?;
+            let d_xds = DeviceBuffer::alloc(&ctx, tokens * (hidden / 16) * 8)?;
+            let d_d2s = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_d2s.write(0, bytemuck::cast_slice(&dst2src))?;
+            let d_off = DeviceBuffer::alloc(&ctx, offsets.len() * 4)?;
+            d_off.write(0, bytemuck::cast_slice(&offsets))?;
+            let d_w = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_w.write(0, bytemuck::cast_slice(&weights))?;
+            let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter)?;
+            let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
+            let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
+            let act_kind = if tokens == 1 { 1 | 0x100 } else { 1 };
+            exps.launch(
+                &kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(),
+                d_d2s.ptr(), d_off.ptr(), d_w.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_part.ptr(),
+                tokens, top_k, act_kind, 0.0, 0.0,
+            )?;
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; total_pairs * hidden];
+            d_part.read(0, bytemuck::cast_slice_mut(&mut got))?;
+            let (cpb_g, ppb_g) = cuda::qsc_cuda::stream_bytes_per_block(c13);
+            let (cpb_d, ppb_d) = cuda::qsc_cuda::stream_bytes_per_block(c2);
+            let bpr_g = hidden / c13.block_elems() as usize;
+            let bpr_d = inter / c2.block_elems() as usize;
+            for pid in 0..total_pairs {
+                let t = pid / top_k;
+                let eid = pair_exp[pid];
+                let gc = &sc.codes(eg)[eid * inter * bpr_g * cpb_g..(eid + 1) * inter * bpr_g * cpb_g];
+                let gp_s = &sc.params(eg)[eid * inter * bpr_g * ppb_g..(eid + 1) * inter * bpr_g * ppb_g];
+                let uc = &sc.codes(eu)[eid * inter * bpr_g * cpb_g..(eid + 1) * inter * bpr_g * cpb_g];
+                let up_s = &sc.params(eu)[eid * inter * bpr_g * ppb_g..(eid + 1) * inter * bpr_g * ppb_g];
+                let dc = &sc.codes(ed)[eid * hidden * bpr_d * cpb_d..(eid + 1) * hidden * bpr_d * cpb_d];
+                let dp_s = &sc.params(ed)[eid * hidden * bpr_d * ppb_d..(eid + 1) * hidden * bpr_d * ppb_d];
+                let gate = gemv_ref_f32(c13, gc, gp_s, inter as u64, hidden as u64, &x_f32[t]);
+                let up = gemv_ref_f32(c13, uc, up_s, inter as u64, hidden as u64, &x_f32[t]);
+                let mid: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+                let mut down = gemv_ref_f32(c2, dc, dp_s, hidden as u64, inter as u64, &mid);
+                for v in &mut down {
+                    *v *= weights[pid];
+                }
+                let max_abs = down.iter().fold(0.5f32, |m, &v| m.max(v.abs()));
+                let tol = max_abs * 3e-2 + 0.05;
+                for h_i in 0..hidden {
+                    assert!(
+                        (got[pid * hidden + h_i] - down[h_i]).abs() < tol,
+                        "MoE M={tokens} ({c13:?},{c2:?}) pid={pid} h={h_i}: got {}, want {}",
+                        got[pid * hidden + h_i],
+                        down[h_i]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
