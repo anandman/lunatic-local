@@ -678,6 +678,50 @@ impl PleMmapTable {
             .context("PLE end offset overflow")?;
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
         ensure!(mmap.len() >= need_end, "PLE file truncated ({} < {need_end})", mmap.len());
+        // Disable 128 KiB sequential read-ahead thrashing on random n-gram PLE page faults!
+        unsafe {
+            libc::madvise(mmap.as_ptr() as *mut libc::c_void, mmap.len(), libc::MADV_RANDOM);
+        }
+        // If host RAM comfortably fits the entire PLE table (`MemAvailable >= 2 * table_len`), warm
+        // the OS page cache asynchronously in the background so cold request #1 runs at full RAM speed!
+        let ple_bytes = (n_rows as usize).saturating_mul(row_bytes);
+        if ple_bytes >= (64 << 20) && !env_flag("LUNATIC_NO_PLE_WARM") {
+            let mem_avail = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemAvailable:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .map(|kb| kb * 1024)
+                })
+                .unwrap_or(0);
+            if mem_avail >= ple_bytes.saturating_mul(2) {
+                let warm_path = path.to_path_buf();
+                let warm_off = data_offset as u64;
+                let warm_len = ple_bytes;
+                std::thread::spawn(move || {
+                    if let Ok(f) = File::open(&warm_path) {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = f.as_raw_fd();
+                        let step: usize = 64 << 20;
+                        let mut done = 0usize;
+                        while done < warm_len {
+                            let take = (warm_len - done).min(step);
+                            unsafe {
+                                libc::posix_fadvise(
+                                    fd,
+                                    (warm_off + done as u64) as libc::off_t,
+                                    take as libc::off_t,
+                                    libc::POSIX_FADV_WILLNEED,
+                                );
+                            }
+                            done += take;
+                        }
+                    }
+                });
+            }
+        }
         Ok(Self {
             _file: file,
             mmap,

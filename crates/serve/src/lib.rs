@@ -99,7 +99,10 @@ impl CudaGraph {
     ) -> Result<cuda::CudaSpecStats> {
         match self {
             Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
-            Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::Qwen4Hf(r) => {
+                r.reset()?;
+                r.generate_stream(ids, max_new, sample, sink)
+            }
         }
     }
     pub fn generate_stream(
@@ -421,7 +424,7 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
-                    let eff_chunk = chunk.unwrap_or(2048);
+                    let eff_chunk = chunk.unwrap_or(if ctx_usize <= 65_536 { 4096 } else { 2048 });
                     let runner = cuda::Qwen4Cuda::open(model, draft_path, ctx_usize, eff_chunk, opts)?;
                     let extra_stops = tok.extra_stops().to_vec();
                     let model_name = model
@@ -515,7 +518,14 @@ impl Engine {
                         cuda::CudaEngine::open_qwen35(model, ctx_usize, eff_chunk, eff_nd, tp_size, devices_spec)?
                     } else {
                         let auto_long = tp_size <= 1 && ctx_usize > cuda::runner::AUTO_FP8_KV_CTX_THRESHOLD;
-                        let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 2048 });
+                        let def_ink_chunk = if auto_long {
+                            1024
+                        } else if tp_size <= 1 && vram0 >= 30 * (1usize << 30) && ctx_usize <= 65_536 {
+                            4096
+                        } else {
+                            2048
+                        };
+                        let eff_chunk = chunk.unwrap_or(def_ink_chunk);
                         let slots = std::env::var("LUNATIC_SLOTS")
                             .ok()
                             .and_then(|s| s.parse::<usize>().ok())

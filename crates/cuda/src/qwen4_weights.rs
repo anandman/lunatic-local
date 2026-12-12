@@ -160,6 +160,9 @@ impl Qwen4PleTable {
         if let Some(info) = st.info(&single_name) {
             is_fp8 = info.dtype == Dtype::F8E4M3;
             let raw = st.get(&single_name, info.dtype, &info.shape)?;
+            unsafe {
+                libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_RANDOM);
+            }
             prefix_rows.push(0);
             shards.push((raw.as_ptr(), info.shape[0]));
             total_rows += info.shape[0];
@@ -174,12 +177,52 @@ impl Qwen4PleTable {
                     is_fp8 = info.dtype == Dtype::F8E4M3;
                 }
                 let raw = st.get(&sname, info.dtype, &info.shape)?;
+                unsafe {
+                    libc::madvise(raw.as_ptr() as *mut libc::c_void, raw.len(), libc::MADV_RANDOM);
+                }
                 prefix_rows.push(total_rows);
                 shards.push((raw.as_ptr(), info.shape[0]));
                 total_rows += info.shape[0];
             }
         }
         ensure!(total_rows > 0, "empty PLE table");
+
+        // Warm PLE safetensors into OS page cache in the background when host RAM has >= 2x headroom
+        let elem_b = if is_fp8 { 1usize } else { 2usize };
+        let total_ple_bytes = total_rows.saturating_mul(hdim).saturating_mul(elem_b);
+        if total_ple_bytes >= (64 << 20) && std::env::var("LUNATIC_NO_PLE_WARM").ok().as_deref() != Some("1") {
+            let mem_avail = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("MemAvailable:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .map(|kb| kb * 1024)
+                })
+                .unwrap_or(0);
+            if mem_avail >= total_ple_bytes.saturating_mul(2) {
+                let warm_dir = dir.to_path_buf();
+                std::thread::spawn(move || {
+                    if let Ok(rd) = std::fs::read_dir(&warm_dir) {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                                if let Ok(f) = std::fs::File::open(&p) {
+                                    use std::os::unix::io::AsRawFd;
+                                    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as libc::off_t;
+                                    if len > 0 {
+                                        unsafe {
+                                            libc::posix_fadvise(f.as_raw_fd(), 0, len, libc::POSIX_FADV_WILLNEED);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
 
         Ok(Some(Self {
             _st: st,

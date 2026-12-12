@@ -4470,11 +4470,22 @@ impl InklingCuda {
                     &mut gqa,
                 )?;
             }
+        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows == 1 && !is_local && (use_pos_ptr || start_pos >= 256) {
+            // 8-warp SIMT GQA-3 Split-KV (`8 KV heads x 32 splits = 256 CTAs x 8 warps = 2,048 warps`!)
+            // Saturates 170-SM RTX 5090 GDDR7 on 4K–32K global decode (eliminating 2-warp TC under-occupancy!)
+            let num_splits: u32 = if self.kernels.sm_count >= 128 { 32 } else { 16 };
+            gqa.k_conv = self.scratch.d_attn_splitk.ptr();
+            gqa.v_conv = 0;
+            gqa._pad = 0x20000 | (num_splits as i32);
+            self.launch_pdl("ink2_gqa_decode_g3_splitk", [1, t_cfg.num_key_value_heads as u32, num_splits], [256, 1, 1], &mut gqa)?;
+            self.launch_pdl("ink2_gqa_splitk_reduce", [1, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
         } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 96 && (use_pos_ptr || start_pos + n_rows >= 256) {
-            let num_splits: u32 = if is_local || self.slot.ctx_cap <= 40_960 {
+            let num_splits: u32 = if is_local {
                 16
-            } else {
+            } else if self.kernels.sm_count >= 128 || self.slot.ctx_cap > 40_960 {
                 32
+            } else {
+                16
             };
             let inline_gqa = n_rows <= 8 && env_flag("INK_INLINE_GQA");
             let gqa_blk: u32 = if n_rows * group <= 32 {

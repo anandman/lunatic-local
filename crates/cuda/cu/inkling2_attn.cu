@@ -1364,13 +1364,15 @@ extern "C" __global__ __launch_bounds__(384) void ink2_gqa_prefill_fp8_tc(const 
 // Supports both single-slot (`a._pad >> 16 == 0`) and multi-slot `batch_slots` (`sub_bs = a._pad >> 16 > 0`),
 // where `a.pos_ptr` points to `i32[B]` and `a.k_cache`/`a.v_cache` point to `const bf16_t* const[B]`.
 LF_KERNEL(ink2_gqa_decode_g3_splitk, Ink2GqaArgs) {
+    lf_pdl_wait();
     int tok = blockIdx.x;
     int kh = blockIdx.y;
     int split = blockIdx.z;
     int num_splits = max(1, a._pad & 0xFFFF);
-    int sub_bs = a._pad >> 16;
+    int sub_bs = (a._pad & 0x20000) ? 0 : (a._pad >> 16);
     int group = a.n_heads / a.n_kv_heads;
     if (tok >= a.tokens || kh >= a.n_kv_heads || split >= num_splits || group != 3 || a.head_dim != 128 || a.d_rel > 32 || a.rel_extent > 1024) {
+        lf_pdl_launch();
         return;
     }
 
@@ -1406,6 +1408,7 @@ LF_KERNEL(ink2_gqa_decode_g3_splitk, Ink2GqaArgs) {
             dst[0] = -FLT_MAX;
             dst[1] = 0.f;
         }
+        lf_pdl_launch();
         return;
     }
 
@@ -1464,14 +1467,23 @@ LF_KERNEL(ink2_gqa_decode_g3_splitk, Ink2GqaArgs) {
 
 #pragma unroll 4
     for (int kp = s_lo + wid; kp < s_hi; kp += nwarps) {
-        int slot = a.cache_is_ring ? (kp % a.cache_cap) : kp;
+        int slot = ((a.cache_is_ring & 1) != 0) ? (kp % a.cache_cap) : kp;
         int64_t kv_off = (int64_t)slot * kv_dim + kh * 128 + d4;
-        uint2 ku = __ldg((const uint2*)(k_cache_ptr + kv_off));
-        uint2 vu = __ldg((const uint2*)(v_cache_ptr + kv_off));
-        const bf16_t* kb = (const bf16_t*)&ku;
-        const bf16_t* vb = (const bf16_t*)&vu;
-        float k0 = lf_bf(kb[0]), k1 = lf_bf(kb[1]), k2 = lf_bf(kb[2]), k3 = lf_bf(kb[3]);
-        float v0 = lf_bf(vb[0]), v1 = lf_bf(vb[1]), v2 = lf_bf(vb[2]), v3 = lf_bf(vb[3]);
+        float k0, k1, k2, k3, v0, v1, v2, v3;
+        if ((a.cache_is_ring & 2) != 0) {
+            float kf[4], vf[4];
+            ink2_load_fp8x4_f32(k_cache_ptr, kv_off, INK2_KV_K_INV, kf);
+            ink2_load_fp8x4_f32(v_cache_ptr, kv_off, INK2_KV_V_INV, vf);
+            k0 = kf[0]; k1 = kf[1]; k2 = kf[2]; k3 = kf[3];
+            v0 = vf[0]; v1 = vf[1]; v2 = vf[2]; v3 = vf[3];
+        } else {
+            uint2 ku = __ldg((const uint2*)(k_cache_ptr + kv_off));
+            uint2 vu = __ldg((const uint2*)(v_cache_ptr + kv_off));
+            const bf16_t* kb = (const bf16_t*)&ku;
+            const bf16_t* vb = (const bf16_t*)&vu;
+            k0 = lf_bf(kb[0]); k1 = lf_bf(kb[1]); k2 = lf_bf(kb[2]); k3 = lf_bf(kb[3]);
+            v0 = lf_bf(vb[0]); v1 = lf_bf(vb[1]); v2 = lf_bf(vb[2]); v3 = lf_bf(vb[3]);
+        }
         int dist = q_pos - kp;
 
 #pragma unroll
@@ -1549,6 +1561,7 @@ LF_KERNEL(ink2_gqa_decode_g3_splitk, Ink2GqaArgs) {
             dst[2 + d4 + 3] = o3;
         }
     }
+    lf_pdl_launch();
 }
 
 // Slot-shared multi-query FP32 SIMT Split-KV Decode/Verify Attention (`grid = [num_b, n_kv_heads, num_splits], block = [256, 1, 1]`):
@@ -1751,8 +1764,9 @@ LF_KERNEL(ink2_gqa_splitk_reduce, Ink2GqaArgs) {
     }
 
     int eff_splits = num_splits;
+    bool simt_g3 = ((a._pad & 0x20000) != 0);
     bool mslot_m1 = ((a._pad & 0x10000) != 0);
-    if (mslot_m1 || a.tokens <= 24) {
+    if (!simt_g3 && (mslot_m1 || a.tokens <= 24)) {
         int base_pos = mslot_m1
             ? a.pos_ptr[tok]
             : (a.pos_ptr ? a.pos_ptr[0] : a.start_pos);

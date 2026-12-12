@@ -368,9 +368,11 @@ LF_KERNEL(q4_qsa_indexer_score, Q4QsaAttendArgs) {
 //    grid = [M, 1, 1], block = [256, 1, 1].
 LF_KERNEL(q4_qsa_indexer_topk, Q4QsaAttendArgs) {
     __shared__ uint32_t s_hist[256];
-    __shared__ uint32_t s_prefix[256];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_woff[8];
+    __shared__ uint32_t s_eq_cnt[8];
+    __shared__ uint32_t s_eq_off[8];
     __shared__ uint32_t s_lo_key;
-    __shared__ uint32_t s_out_cnt;
     __shared__ uint32_t s_eq_rem;
 
     lf_pdl_wait();
@@ -428,18 +430,57 @@ LF_KERNEL(q4_qsa_indexer_topk, Q4QsaAttendArgs) {
     }
 
     uint32_t thresh_key = prefix_key;
-    if (tid == 0) {
-        s_out_cnt = 0u;
-    }
-    __syncthreads();
-
+    uint32_t rem_eq = (uint32_t)rem_k;
     int32_t* dst = a.sel_indices + (int64_t)m * a.sel_stride;
     int kp = a.kpool;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint32_t lane_mask = (1u << lane) - 1u;
 
-    // Pass A: emit all pools strictly greater than thresh_key
-    for (int p = tid; p < n_pool_vis; p += 256) {
-        if (lf_f32_mono_key(sc[p]) > thresh_key) {
-            uint32_t idx = atomicAdd(&s_out_cnt, 1u);
+    // Single deterministic ascending pass (lowest pool index wins ties, strictly sorted ascending!)
+    uint32_t wr = 0u;
+    uint32_t eq_seen = 0u;
+    for (int base = 0; base < n_pool_vis && (int)wr < target_k; base += 256) {
+        int p = base + tid;
+        bool in_p = (p < n_pool_vis);
+        uint32_t key = in_p ? lf_f32_mono_key(sc[p]) : 0u;
+        bool is_gt = in_p && (key > thresh_key);
+        bool is_eq = in_p && (key == thresh_key);
+
+        uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) s_eq_cnt[wid] = __popc(eq_m);
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t c = (lane < 8) ? s_eq_cnt[lane] : 0u;
+            uint32_t s = c;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
+                if (lane >= off) s += prev;
+            }
+            if (lane < 8) s_eq_off[lane] = s - c;
+        }
+        __syncthreads();
+        uint32_t eq_rank = eq_seen + s_eq_off[wid] + (uint32_t)__popc(eq_m & lane_mask);
+        uint32_t chunk_eq = s_eq_off[7] + s_eq_cnt[7];
+        bool take = is_gt || (is_eq && eq_rank < rem_eq);
+
+        uint32_t tk_m = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) s_wcnt[wid] = __popc(tk_m);
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t c = (lane < 8) ? s_wcnt[lane] : 0u;
+            uint32_t s = c;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
+                if (lane >= off) s += prev;
+            }
+            if (lane < 8) s_woff[lane] = s - c;
+        }
+        __syncthreads();
+        if (take) {
+            uint32_t idx = wr + s_woff[wid] + (uint32_t)__popc(tk_m & lane_mask);
             if ((int)idx < target_k) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -447,32 +488,19 @@ LF_KERNEL(q4_qsa_indexer_topk, Q4QsaAttendArgs) {
                 }
             }
         }
+        wr += s_woff[7] + s_wcnt[7];
+        eq_seen += chunk_eq;
+        __syncthreads();
     }
-    __syncthreads();
-
-    // Pass B: fill remaining ties equal to thresh_key up to `target_k`
-    for (int p = tid; p < n_pool_vis; p += 256) {
-        if (lf_f32_mono_key(sc[p]) == thresh_key) {
-            uint32_t idx = atomicAdd(&s_out_cnt, 1u);
-            if ((int)idx < target_k) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    if (j < kp) dst[(int)idx * kp + j] = p * kp + j;
-                }
-            }
-        }
-    }
-    __syncthreads();
 
     // Pass C: append incomplete tail tokens `[n_pool_vis * kpool ..= pos]`
     if (tid == 0) {
-        int n_sel = min((int)s_out_cnt, target_k) * kp;
+        int n_sel = min((int)wr, target_k) * kp;
         for (int t = n_pool_vis * kp; t <= pos; ++t) {
             dst[n_sel++] = t;
         }
         a.sel_counts[m] = n_sel;
     }
-    (void)s_prefix;
     lf_pdl_launch();
 }
 

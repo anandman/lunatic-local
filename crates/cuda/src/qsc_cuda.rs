@@ -1427,6 +1427,7 @@ impl QscMoeExperts {
                 Canonical::Iq4Nl => Some("qsc_moe_w13_iq4nl_m1"),
                 Canonical::Q4K => Some("qsc_moe_w13_q4k_m1"),
                 Canonical::Q5K => Some("qsc_moe_w13_q5k_m1"),
+                Canonical::Q8 => Some("qsc_moe_w13_q8_m1"),
                 _ => None,
             }
         };
@@ -1436,6 +1437,7 @@ impl QscMoeExperts {
             Canonical::Iq4Nl => Some("qsc_moe_w2_iq4nl_m1"),
             Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
             Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
+            Canonical::Q8 => Some("qsc_moe_w2_q8_m1"),
             _ => None,
         };
         if tokens == 1
@@ -1467,6 +1469,7 @@ impl QscMoeExperts {
                     Canonical::Q4K => "qsc_moe_w13_q4k_dp4a",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
                     Canonical::Q5K => "qsc_moe_w13_q5k_dp4a",
+                    Canonical::Q8 => "qsc_moe_w13_q8_dp4a",
                     _ => "qsc_moe_w13_act_dp4a",
                 }
             };
@@ -1476,6 +1479,7 @@ impl QscMoeExperts {
                 Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",
+                Canonical::Q8 => "qsc_moe_w2_q8_dp4a",
                 _ => "qsc_moe_w2_dp4a",
             };
             unsafe {
@@ -1495,6 +1499,7 @@ impl QscMoeExperts {
                     Canonical::Iq4Xs if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma32",
                     Canonical::Q4K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_imma32",
                     Canonical::Q5K if has_imma32 && (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_imma32",
+                    Canonical::Q8 if has_imma32 && (self.hidden & 127) == 0 => "qsc_moe_w13_q8_imma32",
                     Canonical::Nvfp4 if use_hmma && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
                     _ => "qsc_moe_w13_act_imma",
@@ -1504,6 +1509,7 @@ impl QscMoeExperts {
                 Canonical::Iq4Xs if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_imma32",
                 Canonical::Q4K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma32",
                 Canonical::Q5K if has_imma32 && (self.inter & 255) == 0 => "qsc_moe_w2_q5k_imma32",
+                Canonical::Q8 if has_imma32 && (self.inter & 127) == 0 => "qsc_moe_w2_q8_imma32",
                 Canonical::Nvfp4 if use_hmma && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
