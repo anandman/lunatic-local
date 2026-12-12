@@ -1250,3 +1250,241 @@ fn qwen4_host_mmap_ple_matches_pread() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qwen4_hc_splitk_merged_swiglu_kv_and_multi_cta_combine_parity() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+
+    // 1. `q4_hc_lo_silu_q8` with `split_k = 2` (`flags = 1 | (2 << 8)`) matches summed single-plane `split_k = 1`
+    {
+        let (lr, hc, stride) = (64usize, 4usize, 68usize);
+        let p0: Vec<f32> = (0..stride).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let p1: Vec<f32> = (0..stride).map(|i| ((i as f32) * 0.17).cos()).collect();
+        let sum: Vec<f32> = p0.iter().zip(&p1).map(|(a, b)| a + b).collect();
+        let mut both = p0.clone();
+        both.extend_from_slice(&p1);
+
+        let d_sum = DeviceBuffer::alloc(&ctx, stride * 4)?;
+        d_sum.write(0, bytemuck::cast_slice(&sum))?;
+        let d_both = DeviceBuffer::alloc(&ctx, 2 * stride * 4)?;
+        d_both.write(0, bytemuck::cast_slice(&both))?;
+        let d_inj_ref = DeviceBuffer::alloc(&ctx, hc * 4)?;
+        let d_bf_ref = DeviceBuffer::alloc(&ctx, lr * 2)?;
+        let d_q8_ref = DeviceBuffer::alloc(&ctx, lr)?;
+        let d_ds_ref = DeviceBuffer::alloc(&ctx, (lr / 16) * 8)?;
+        let d_inj_sk = DeviceBuffer::alloc(&ctx, hc * 4)?;
+        let d_bf_sk = DeviceBuffer::alloc(&ctx, lr * 2)?;
+        let d_q8_sk = DeviceBuffer::alloc(&ctx, lr)?;
+        let d_ds_sk = DeviceBuffer::alloc(&ctx, (lr / 16) * 8)?;
+
+        let mut a_ref = Q4HcArgs {
+            sub_in: d_sum.ptr(),
+            inject_w: d_inj_ref.ptr(),
+            out_bf16: d_bf_ref.ptr(),
+            out_q8: d_q8_ref.ptr(),
+            out_ds: d_ds_ref.ptr(),
+            m: 1,
+            hc: hc as i32,
+            low_rank: lr as i32,
+            stride: stride as i32,
+            flags: 1,
+            inv_hc: 0.25,
+            ..Default::default()
+        };
+        let mut a_sk = Q4HcArgs {
+            sub_in: d_both.ptr(),
+            inject_w: d_inj_sk.ptr(),
+            out_bf16: d_bf_sk.ptr(),
+            out_q8: d_q8_sk.ptr(),
+            out_ds: d_ds_sk.ptr(),
+            flags: 1 | (2 << 8),
+            ..a_ref
+        };
+        unsafe {
+            kernels.launch("q4_hc_lo_silu_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut a_ref)?;
+            kernels.launch("q4_hc_lo_silu_q8", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &stream), &mut a_sk)?;
+        }
+        stream.synchronize()?;
+        let (mut r_bf, mut s_bf) = (vec![0u16; lr], vec![0u16; lr]);
+        let (mut r_inj, mut s_inj) = (vec![0.0f32; hc], vec![0.0f32; hc]);
+        d_bf_ref.read(0, bytemuck::cast_slice_mut(&mut r_bf))?;
+        d_bf_sk.read(0, bytemuck::cast_slice_mut(&mut s_bf))?;
+        d_inj_ref.read(0, bytemuck::cast_slice_mut(&mut r_inj))?;
+        d_inj_sk.read(0, bytemuck::cast_slice_mut(&mut s_inj))?;
+        assert_eq!(r_bf, s_bf, "split_k=2 q4_hc_lo_silu_q8 bf16 mismatch");
+        assert_eq!(r_inj, s_inj, "split_k=2 q4_hc_lo_silu_q8 inject_w mismatch");
+    }
+
+    // 2. Merged `[gate|up]` `q4_swiglu_q8` (`sh_up = 0`) matches separate `(sh_gate, sh_up)`
+    {
+        let (m, sh_inter) = (3usize, 128usize);
+        let gate: Vec<f32> = (0..m * sh_inter).map(|i| ((i as f32) * 0.09).sin()).collect();
+        let up: Vec<f32> = (0..m * sh_inter).map(|i| ((i as f32) * 0.11).cos()).collect();
+        let mut merged = Vec::with_capacity(m * 2 * sh_inter);
+        for mi in 0..m {
+            merged.extend_from_slice(&gate[mi * sh_inter..(mi + 1) * sh_inter]);
+            merged.extend_from_slice(&up[mi * sh_inter..(mi + 1) * sh_inter]);
+        }
+        let d_g = DeviceBuffer::alloc(&ctx, gate.len() * 4)?;
+        d_g.write(0, bytemuck::cast_slice(&gate))?;
+        let d_u = DeviceBuffer::alloc(&ctx, up.len() * 4)?;
+        d_u.write(0, bytemuck::cast_slice(&up))?;
+        let d_mg = DeviceBuffer::alloc(&ctx, merged.len() * 4)?;
+        d_mg.write(0, bytemuck::cast_slice(&merged))?;
+        let d_bf_ref = DeviceBuffer::alloc(&ctx, m * sh_inter * 2)?;
+        let d_q8_ref = DeviceBuffer::alloc(&ctx, m * sh_inter)?;
+        let d_ds_ref = DeviceBuffer::alloc(&ctx, m * (sh_inter / 16) * 8)?;
+        let d_bf_m = DeviceBuffer::alloc(&ctx, m * sh_inter * 2)?;
+        let d_q8_m = DeviceBuffer::alloc(&ctx, m * sh_inter)?;
+        let d_ds_m = DeviceBuffer::alloc(&ctx, m * (sh_inter / 16) * 8)?;
+        let mut ma_ref = Q4MoeArgs {
+            sh_gate: d_g.ptr(),
+            sh_up: d_u.ptr(),
+            sh_bf16: d_bf_ref.ptr(),
+            sh_q8: d_q8_ref.ptr(),
+            sh_ds: d_ds_ref.ptr(),
+            m: m as i32,
+            sh_inter: sh_inter as i32,
+            ..Default::default()
+        };
+        let mut ma_m = Q4MoeArgs {
+            sh_gate: d_mg.ptr(),
+            sh_up: 0,
+            sh_bf16: d_bf_m.ptr(),
+            sh_q8: d_q8_m.ptr(),
+            sh_ds: d_ds_m.ptr(),
+            ..ma_ref
+        };
+        unsafe {
+            kernels.launch("q4_swiglu_q8", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut ma_ref)?;
+            kernels.launch("q4_swiglu_q8", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut ma_m)?;
+        }
+        stream.synchronize()?;
+        let (mut r_bf, mut m_bf) = (vec![0u16; m * sh_inter], vec![0u16; m * sh_inter]);
+        d_bf_ref.read(0, bytemuck::cast_slice_mut(&mut r_bf))?;
+        d_bf_m.read(0, bytemuck::cast_slice_mut(&mut m_bf))?;
+        assert_eq!(r_bf, m_bf, "merged q4_swiglu_q8 mismatch");
+    }
+
+    // 3. Merged `[k|v]` `q4_qsa_prep` (`v_in = 0`) matches separate `(k_in, v_in)`
+    {
+        let (m, nh, nkv, hd, ctx_len) = (2usize, 4usize, 2usize, 256usize, 16usize);
+        let qg: Vec<f32> = (0..m * nh * 2 * hd).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let k: Vec<f32> = (0..m * nkv * hd).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let v: Vec<f32> = (0..m * nkv * hd).map(|i| ((i as f32) * 0.11).sin()).collect();
+        let mut kv_merged = Vec::with_capacity(m * 2 * nkv * hd);
+        for mi in 0..m {
+            kv_merged.extend_from_slice(&k[mi * nkv * hd..(mi + 1) * nkv * hd]);
+            kv_merged.extend_from_slice(&v[mi * nkv * hd..(mi + 1) * nkv * hd]);
+        }
+        let qk_norms: Vec<f32> = (0..2 * hd).map(|i| 0.8 + 0.2 * ((i as f32) * 0.03).cos()).collect();
+        let d_qg = DeviceBuffer::alloc(&ctx, qg.len() * 4)?;
+        d_qg.write(0, bytemuck::cast_slice(&qg))?;
+        let d_k = DeviceBuffer::alloc(&ctx, k.len() * 4)?;
+        d_k.write(0, bytemuck::cast_slice(&k))?;
+        let d_v = DeviceBuffer::alloc(&ctx, v.len() * 4)?;
+        d_v.write(0, bytemuck::cast_slice(&v))?;
+        let d_kvm = DeviceBuffer::alloc(&ctx, kv_merged.len() * 4)?;
+        d_kvm.write(0, bytemuck::cast_slice(&kv_merged))?;
+        let d_n = DeviceBuffer::alloc(&ctx, qk_norms.len() * 4)?;
+        d_n.write(0, bytemuck::cast_slice(&qk_norms))?;
+        let d_qo = DeviceBuffer::alloc(&ctx, m * nh * hd * 4)?;
+        let d_go = DeviceBuffer::alloc(&ctx, m * nh * hd * 4)?;
+        let d_kv1 = DeviceBuffer::alloc(&ctx, ctx_len * 2 * nkv * 128 * 4)?;
+        let d_kv2 = DeviceBuffer::alloc(&ctx, ctx_len * 2 * nkv * 128 * 4)?;
+        d_kv1.zero()?;
+        d_kv2.zero()?;
+        let d_fr = DeviceBuffer::alloc(&ctx, 16)?;
+        d_fr.write(0, bytemuck::cast_slice(&[2u32, 0, 1, 0]))?;
+        let mut qa1 = Q4QsaArgs {
+            q_gate: d_qg.ptr(),
+            k_in: d_k.ptr(),
+            v_in: d_v.ptr(),
+            qk_norms: d_n.ptr(),
+            q_out: d_qo.ptr(),
+            gate_out: d_go.ptr(),
+            kv_cache: d_kv1.ptr(),
+            frame: d_fr.ptr(),
+            m: m as i32,
+            layer: 0,
+            ctx: ctx_len as i32,
+            n_head: nh as i32,
+            n_kv: nkv as i32,
+            hd: hd as i32,
+            n_rot: 64,
+            eps: 1e-6,
+            rope_base: 10_000_000.0,
+            ..Default::default()
+        };
+        let mut qa2 = Q4QsaArgs {
+            k_in: d_kvm.ptr(),
+            v_in: 0,
+            kv_cache: d_kv2.ptr(),
+            ..qa1
+        };
+        unsafe {
+            kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &stream), &mut qa1)?;
+            kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &stream), &mut qa2)?;
+        }
+        stream.synchronize()?;
+        let (mut kv1, mut kv2) = (vec![0u32; ctx_len * 2 * nkv * 128], vec![0u32; ctx_len * 2 * nkv * 128]);
+        d_kv1.read(0, bytemuck::cast_slice_mut(&mut kv1))?;
+        d_kv2.read(0, bytemuck::cast_slice_mut(&mut kv2))?;
+        assert_eq!(kv1, kv2, "merged [k|v] q4_qsa_prep mismatch");
+    }
+
+    // 4. Multi-CTA `q4_moe_shexp_combine` (`grid = [4, 1, 1], block = [128, 1, 1]`) matches 1-CTA `[1, 1, 1], [512, 1, 1]`
+    {
+        let (e, hc, top_k) = (2048usize, 4usize, 8usize);
+        let cur: Vec<f32> = (0..e).map(|i| ((i as f32) * 0.03).sin()).collect();
+        let gw: Vec<f32> = (0..e).map(|i| ((i as f32) * 0.05).cos() * 0.1).collect();
+        let sh: Vec<f32> = (0..e).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let ep: Vec<f32> = (0..top_k * e).map(|i| ((i as f32) * 0.11).cos() * 0.2).collect();
+        let inj = [0.5f32, 1.1, 0.8, 1.3];
+        let res0: Vec<f32> = (0..hc * e).map(|i| ((i as f32) * 0.02).sin()).collect();
+
+        let d_cur = DeviceBuffer::alloc(&ctx, e * 4)?;
+        d_cur.write(0, bytemuck::cast_slice(&cur))?;
+        let d_gw = DeviceBuffer::alloc(&ctx, e * 4)?;
+        d_gw.write(0, bytemuck::cast_slice(&gw))?;
+        let d_sh = DeviceBuffer::alloc(&ctx, e * 4)?;
+        d_sh.write(0, bytemuck::cast_slice(&sh))?;
+        let d_ep = DeviceBuffer::alloc(&ctx, ep.len() * 4)?;
+        d_ep.write(0, bytemuck::cast_slice(&ep))?;
+        let d_inj = DeviceBuffer::alloc(&ctx, hc * 4)?;
+        d_inj.write(0, bytemuck::cast_slice(&inj))?;
+        let d_r1 = DeviceBuffer::alloc(&ctx, res0.len() * 4)?;
+        d_r1.write(0, bytemuck::cast_slice(&res0))?;
+        let d_r4 = DeviceBuffer::alloc(&ctx, res0.len() * 4)?;
+        d_r4.write(0, bytemuck::cast_slice(&res0))?;
+
+        let mut ma1 = Q4MoeArgs {
+            exp_partials: d_ep.ptr(),
+            sh_down: d_sh.ptr(),
+            cur_f32: d_cur.ptr(),
+            shexp_gate_w: d_gw.ptr(),
+            inject_w: d_inj.ptr(),
+            res_hc_or_bf16: d_r1.ptr(),
+            m: 1,
+            n_embd: e as i32,
+            top_k: top_k as i32,
+            hc: hc as i32,
+            write_bf16_partial: 0,
+            ..Default::default()
+        };
+        let mut ma4 = Q4MoeArgs { res_hc_or_bf16: d_r4.ptr(), ..ma1 };
+        unsafe {
+            kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([1, 1, 1], [512, 1, 1], &stream), &mut ma1)?;
+            kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([4, 1, 1], [128, 1, 1], &stream), &mut ma4)?;
+        }
+        stream.synchronize()?;
+        let (mut out1, mut out4) = (vec![0.0f32; res0.len()], vec![0.0f32; res0.len()]);
+        d_r1.read(0, bytemuck::cast_slice_mut(&mut out1))?;
+        d_r4.read(0, bytemuck::cast_slice_mut(&mut out4))?;
+        let max_err = out1.iter().zip(&out4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "multi-CTA q4_moe_shexp_combine max_err={max_err}");
+    }
+    Ok(())
+}

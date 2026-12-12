@@ -1141,3 +1141,229 @@ fn qsc_moe_m2_iq4xs_and_iq4nl_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qsc_m1_splitk_cubins_are_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cubins_for_arch(arch).unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf) = tbl
+            .iter()
+            .find(|&&(stem, _)| stem == "qsc_gemv")
+            .unwrap_or_else(|| panic!("missing qsc_gemv in {arch}"));
+        let syms = cuda::runtime::kernel_names_from_elf(elf)?;
+        for expected in [
+            "qsc_gemv_iq4xs_m1_sk",
+            "qsc_gemv_q4k_m1_sk",
+            "qsc_gemv_q5k_m1_sk",
+            "qsc_gemv_q6k_m1_sk",
+            "qsc_gemv_q8_m1_sk",
+            "qsc_gemv_bf16_m1_sk",
+            "qsc_gemv_f32_m1_sk",
+        ] {
+            assert!(syms.iter().any(|s| s == expected), "{arch} qsc_gemv missing {expected}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_m1_splitk_and_moe_imma32_bk128_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    use cuda::qsc_cuda::QscMoeExperts;
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    // 1. M=1 Split-K GEMV across all 7 hot formats (`N = 260, K = 1024, split_k = 2, 4`)
+    for &canon in &[
+        Canonical::Iq4Xs,
+        Canonical::Q4K,
+        Canonical::Q5K,
+        Canonical::Q6K,
+        Canonical::Q8,
+        Canonical::Bf16,
+        Canonical::F32,
+    ] {
+        let (rows, cols) = (260usize, 1024usize);
+        let bytes = finite_quant_blocks(canon, rows * cols / canon.block_elems() as usize, 505);
+        let dims = [cols as u64, rows as u64];
+        let gp = tmp.path().join(format!("m1sk_{canon:?}.gguf"));
+        let sp = tmp.path().join(format!("m1sk_{canon:?}.qsc"));
+        make_gguf(&gp, &[("w.weight", &dims[..], ggml_type_id(canon), bytes)]);
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let ql = QscLinear::upload_full(&ctx, &sc, "w.weight", None, false)?;
+
+        let mut xb = Vec::with_capacity(cols * 2);
+        let mut xf = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let bf = bf16::from_f32(((c as f32) * 0.043).sin() * 1.1);
+            xb.extend_from_slice(&bf.to_bits().to_le_bytes());
+            xf.push(bf.to_f32());
+        }
+        let d_x = DeviceBuffer::alloc(&ctx, xb.len())?;
+        d_x.write(0, &xb)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, cols)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, (cols / 16) * 8)?;
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_x.ptr(),
+            x_q8: d_xq.ptr(),
+            x_ds: d_xds.ptr(),
+            rows: 1,
+            cols: cols as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([1, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+        }
+        let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, cols as u64, &xf);
+        let row_max = want.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+        let tol = row_max * 1e-2 + 0.1;
+
+        for &sk in &[2usize, 4usize] {
+            let d_part = DeviceBuffer::alloc(&ctx, sk * rows * 4)?;
+            let launched = ql.try_launch_m1_splitk(
+                &kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(), d_part.ptr(), sk,
+            )?;
+            assert!(launched, "expected try_launch_m1_splitk=true for {canon:?}");
+            stream.synchronize()?;
+            let mut parts = vec![0.0f32; sk * rows];
+            d_part.read(0, bytemuck::cast_slice_mut(&mut parts))?;
+            for r in 0..rows {
+                let mut got = 0.0f32;
+                for s in 0..sk {
+                    got += parts[s * rows + r];
+                }
+                assert!(
+                    (got - want[r]).abs() < tol,
+                    "m1_splitk {canon:?} sk={sk} row={r}: got={got}, want={} (tol={tol})",
+                    want[r]
+                );
+            }
+        }
+    }
+
+    // 2. MoE `IMMA32` `BK=128` (`M = 64, total_pairs = 128 -> use top_k=3 so total_pairs = 192 > 128!`)
+    if sm.has_imma_s8() {
+        let (hidden, inter, n_exp, top_k, tokens) = (512usize, 256usize, 4usize, 3usize, 64usize);
+        let total_pairs = tokens * top_k;
+        for &canon in &[Canonical::Iq4Xs, Canonical::Q4K, Canonical::Q5K] {
+            let g_b = finite_quant_blocks(canon, n_exp * inter * hidden / canon.block_elems() as usize, 701);
+            let u_b = finite_quant_blocks(canon, n_exp * inter * hidden / canon.block_elems() as usize, 702);
+            let d_b = finite_quant_blocks(canon, n_exp * hidden * inter / canon.block_elems() as usize, 703);
+            let dims_gu = [hidden as u64, inter as u64, n_exp as u64];
+            let dims_dn = [inter as u64, hidden as u64, n_exp as u64];
+            let gp = tmp.path().join(format!("bk128_moe_{canon:?}.gguf"));
+            let sp = tmp.path().join(format!("bk128_moe_{canon:?}.qsc"));
+            make_gguf(
+                &gp,
+                &[
+                    ("g.weight", &dims_gu[..], ggml_type_id(canon), g_b),
+                    ("u.weight", &dims_gu[..], ggml_type_id(canon), u_b),
+                    ("d.weight", &dims_dn[..], ggml_type_id(canon), d_b),
+                ],
+            );
+            let g = gguf::Gguf::open(&gp)?;
+            sidecar::build(&g, &sp, 4096)?;
+            let sc = sidecar::Sidecar::open(&sp)?;
+            let eg = sc.tensor("g.weight").unwrap();
+            let eu = sc.tensor("u.weight").unwrap();
+            let ed = sc.tensor("d.weight").unwrap();
+            let exps = QscMoeExperts::upload_split_gate_up(
+                &ctx, &sc, "g.weight", "u.weight", None, None, "d.weight", None, n_exp, inter, hidden, 0, 1, false,
+            )?;
+
+            let mut x_bf16 = Vec::with_capacity(tokens * hidden * 2);
+            let mut x_f32 = Vec::with_capacity(tokens);
+            for t in 0..tokens {
+                let mut row = Vec::with_capacity(hidden);
+                for h_i in 0..hidden {
+                    let bf = bf16::from_f32((((t * 17 + h_i) as f32) * 0.05).cos() * 0.7);
+                    x_bf16.extend_from_slice(&bf.to_bits().to_le_bytes());
+                    row.push(bf.to_f32());
+                }
+                x_f32.push(row);
+            }
+            let mut buckets = vec![Vec::<i32>::new(); n_exp];
+            let mut pair_exp = vec![0usize; total_pairs];
+            let mut weights = vec![0.0f32; total_pairs];
+            for t in 0..tokens {
+                for k in 0..top_k {
+                    let pid = t * top_k + k;
+                    let eid = (t + k) % n_exp;
+                    pair_exp[pid] = eid;
+                    weights[pid] = 0.25 + 0.1 * k as f32;
+                    buckets[eid].push(pid as i32);
+                }
+            }
+            let mut offsets = vec![0i32; n_exp + 1];
+            let mut dst2src = Vec::with_capacity(total_pairs);
+            for e in 0..n_exp {
+                offsets[e] = dst2src.len() as i32;
+                dst2src.extend_from_slice(&buckets[e]);
+            }
+            offsets[n_exp] = dst2src.len() as i32;
+
+            let d_x = DeviceBuffer::alloc(&ctx, x_bf16.len())?;
+            d_x.write(0, &x_bf16)?;
+            let d_xq = DeviceBuffer::alloc(&ctx, tokens * hidden)?;
+            let d_xds = DeviceBuffer::alloc(&ctx, tokens * (hidden / 16) * 8)?;
+            let d_d2s = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_d2s.write(0, bytemuck::cast_slice(&dst2src))?;
+            let d_off = DeviceBuffer::alloc(&ctx, offsets.len() * 4)?;
+            d_off.write(0, bytemuck::cast_slice(&offsets))?;
+            let d_w = DeviceBuffer::alloc(&ctx, total_pairs * 4)?;
+            d_w.write(0, bytemuck::cast_slice(&weights))?;
+            let d_mid_q8 = DeviceBuffer::alloc(&ctx, total_pairs * inter)?;
+            let d_mid_ds = DeviceBuffer::alloc(&ctx, total_pairs * (inter / 16) * 8)?;
+            let d_part = DeviceBuffer::alloc(&ctx, total_pairs * hidden * 4)?;
+
+            exps.launch(
+                &kernels, &stream, d_x.ptr(), d_xq.ptr(), d_xds.ptr(),
+                d_d2s.ptr(), d_off.ptr(), d_w.ptr(), d_mid_q8.ptr(), d_mid_ds.ptr(), d_part.ptr(),
+                tokens, top_k, 1, 0.0, 0.0,
+            )?;
+            stream.synchronize()?;
+            let mut got = vec![0.0f32; total_pairs * hidden];
+            d_part.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+            let (cpb, ppb) = cuda::qsc_cuda::stream_bytes_per_block(canon);
+            let bpr_g = hidden / canon.block_elems() as usize;
+            let bpr_d = inter / canon.block_elems() as usize;
+            for pid in [0usize, 1, 7, 95, 191] {
+                let t = pid / top_k;
+                let eid = pair_exp[pid];
+                let gc = &sc.codes(eg)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                let gp_s = &sc.params(eg)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                let uc = &sc.codes(eu)[eid * inter * bpr_g * cpb..(eid + 1) * inter * bpr_g * cpb];
+                let up_s = &sc.params(eu)[eid * inter * bpr_g * ppb..(eid + 1) * inter * bpr_g * ppb];
+                let dc = &sc.codes(ed)[eid * hidden * bpr_d * cpb..(eid + 1) * hidden * bpr_d * cpb];
+                let dp_s = &sc.params(ed)[eid * hidden * bpr_d * ppb..(eid + 1) * hidden * bpr_d * ppb];
+                let gate = gemv_ref_f32(canon, gc, gp_s, inter as u64, hidden as u64, &x_f32[t]);
+                let up = gemv_ref_f32(canon, uc, up_s, inter as u64, hidden as u64, &x_f32[t]);
+                let mid: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+                let mut down = gemv_ref_f32(canon, dc, dp_s, hidden as u64, inter as u64, &mid);
+                for v in &mut down {
+                    *v *= weights[pid];
+                }
+                let max_abs = down.iter().fold(0.5f32, |m, &v| m.max(v.abs()));
+                let tol = max_abs * 3e-2 + 0.05;
+                for h_i in 0..hidden {
+                    assert!(
+                        (got[pid * hidden + h_i] - down[h_i]).abs() < tol,
+                        "BK=128 MoE IMMA32 {canon:?} pid={pid} h={h_i}: got {}, want {}",
+                        got[pid * hidden + h_i],
+                        down[h_i]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

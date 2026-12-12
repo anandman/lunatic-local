@@ -13,7 +13,7 @@
 //!   multi-turn `PrefixSlot` recurrent state caching (`~0.5 ms` restore).
 
 use crate::params::{Q4ArgmaxArgs, Q4GdnArgs, Q4HcArgs, Q4MoeArgs, Q4QsaArgs, Q4QscPleArgs, QscQuantXArgs};
-use crate::qsc_cuda::{stream_bytes_per_block, QscLinear, QscMoeExperts};
+use crate::qsc_cuda::{qsc_pdl_enabled, stream_bytes_per_block, QscLinear, QscMoeExperts};
 use crate::runner::{align256, env_flag, sample_host_logits, try_capture_graph, CudaSampleCfg, CudaSpecStats};
 use crate::runtime::{
     copy_dtod_async, Context, Device, DeviceBuffer, Event, GraphExec, HostMappedBuffer, Kernels, LaunchConfig,
@@ -1078,6 +1078,13 @@ struct DevPleWeights {
     sharded_k: bool,
 }
 
+/// Sibling projections merged into one contiguous `QscLinear` when canonical formats match,
+/// saving kernel launches and doubling CTA occupancy without extra VRAM.
+enum QscPair {
+    Merged(QscLinear),
+    Split(QscLinear, QscLinear),
+}
+
 enum DevMixer {
     Gdn {
         gdn_idx: u32,
@@ -1092,8 +1099,7 @@ enum DevMixer {
     Qsa {
         qsa_idx: u32,
         w_q: QscLinear,
-        w_k: QscLinear,
-        w_v: QscLinear,
+        w_kv: QscPair,
         qk_norms: DeviceBuffer,
         w_idx_q: QscLinear,
         w_idx_k: QscLinear,
@@ -1114,8 +1120,7 @@ struct DevBlock {
     w_router: QscLinear,
     experts: QscMoeExperts,
     shexp_gate_w: DeviceBuffer,
-    w_sh_gate: QscLinear,
-    w_sh_up: QscLinear,
+    w_sh_gu: QscPair,
     w_sh_down: QscLinear,
 }
 
@@ -1293,20 +1298,55 @@ impl Qwen4Weights {
                 *qsa_idx += 1;
                 let hd = full_cfg.head_dim as usize;
                 let h = full_cfg.n_embd as usize;
-                let (w_q, w_k, w_v, w_out) = if b_tp == 1 {
+                let (w_q, w_kv, w_out) = if b_tp == 1 {
+                    let k_name = pfx("attn_k.weight");
+                    let v_name = pfx("attn_v.weight");
+                    let kv_rows = (full_cfg.head_count_kv as usize) * hd;
+                    let w_kv = if let Some(merged) = QscLinear::upload_merged_rows(
+                        ctx,
+                        sc,
+                        &[(&k_name, 0, kv_rows), (&v_name, 0, kv_rows)],
+                        h,
+                        None,
+                        b_dn,
+                    )? {
+                        QscPair::Merged(merged)
+                    } else {
+                        QscPair::Split(
+                            QscLinear::upload_full(ctx, sc, &k_name, None, b_dn)?,
+                            QscLinear::upload_full(ctx, sc, &v_name, None, b_dn)?,
+                        )
+                    };
                     (
                         QscLinear::upload_full(ctx, sc, &pfx("attn_q.weight"), None, b_dn)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_k.weight"), None, b_dn)?,
-                        QscLinear::upload_full(ctx, sc, &pfx("attn_v.weight"), None, b_dn)?,
+                        w_kv,
                         QscLinear::upload_full(ctx, sc, &pfx("attn_output.weight"), None, b_dn)?,
                     )
                 } else {
                     let lnh = b_cfg.head_count as usize;
                     let lnkv = b_cfg.head_count_kv as usize;
+                    let k_name = pfx("attn_k.weight");
+                    let v_name = pfx("attn_v.weight");
+                    let r0 = b_rank * lnkv * hd;
+                    let nr = lnkv * hd;
+                    let w_kv = if let Some(merged) = QscLinear::upload_merged_rows(
+                        ctx,
+                        sc,
+                        &[(&k_name, r0, nr), (&v_name, r0, nr)],
+                        h,
+                        None,
+                        b_dn,
+                    )? {
+                        QscPair::Merged(merged)
+                    } else {
+                        QscPair::Split(
+                            QscLinear::upload_submatrix(ctx, sc, &k_name, r0, nr, 0, h, None, b_dn)?,
+                            QscLinear::upload_submatrix(ctx, sc, &v_name, r0, nr, 0, h, None, b_dn)?,
+                        )
+                    };
                     (
                         QscLinear::upload_submatrix(ctx, sc, &pfx("attn_q.weight"), b_rank * lnh * 2 * hd, lnh * 2 * hd, 0, h, None, b_dn)?,
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_k.weight"), b_rank * lnkv * hd, lnkv * hd, 0, h, None, b_dn)?,
-                        QscLinear::upload_submatrix(ctx, sc, &pfx("attn_v.weight"), b_rank * lnkv * hd, lnkv * hd, 0, h, None, b_dn)?,
+                        w_kv,
                         QscLinear::upload_submatrix(ctx, sc, &pfx("attn_output.weight"), 0, h, b_rank * lnh * hd, lnh * hd, None, b_dn)?,
                     )
                 };
@@ -1318,8 +1358,7 @@ impl Qwen4Weights {
                 DevMixer::Qsa {
                     qsa_idx: qi,
                     w_q,
-                    w_k,
-                    w_v,
+                    w_kv,
                     qk_norms: upload_f32s(ctx, &qkn)?,
                     w_idx_q: QscLinear::upload_full(ctx, sc, &pfx("indexer.q_proj.weight"), None, b_dn)?,
                     w_idx_k: QscLinear::upload_full(ctx, sc, &pfx("indexer.k_proj.weight"), None, b_dn)?,
@@ -1352,19 +1391,51 @@ impl Qwen4Weights {
             )?;
 
             let shexp_gate_w = upload_f32s(ctx, &gguf_f32(g, &pfx("ffn_gate_inp_shexp.weight"))?)?;
-            let (w_sh_gate, w_sh_up, w_sh_down) = if b_tp == 1 {
-                (
-                    QscLinear::upload_full(ctx, sc, &pfx("ffn_gate_shexp.weight"), None, b_dn)?,
-                    QscLinear::upload_full(ctx, sc, &pfx("ffn_up_shexp.weight"), None, b_dn)?,
-                    QscLinear::upload_full(ctx, sc, &pfx("ffn_down_shexp.weight"), None, b_dn)?,
-                )
+            let (w_sh_gu, w_sh_down) = if b_tp == 1 {
+                let g_name = pfx("ffn_gate_shexp.weight");
+                let u_name = pfx("ffn_up_shexp.weight");
+                let sh_rows = full_cfg.n_ff_shexp as usize;
+                let h = full_cfg.n_embd as usize;
+                let w_sh_gu = if let Some(merged) = QscLinear::upload_merged_rows(
+                    ctx,
+                    sc,
+                    &[(&g_name, 0, sh_rows), (&u_name, 0, sh_rows)],
+                    h,
+                    None,
+                    b_dn,
+                )? {
+                    QscPair::Merged(merged)
+                } else {
+                    QscPair::Split(
+                        QscLinear::upload_full(ctx, sc, &g_name, None, b_dn)?,
+                        QscLinear::upload_full(ctx, sc, &u_name, None, b_dn)?,
+                    )
+                };
+                (w_sh_gu, QscLinear::upload_full(ctx, sc, &pfx("ffn_down_shexp.weight"), None, b_dn)?)
             } else {
                 let lsh = b_cfg.n_ff_shexp as usize;
                 let h = full_cfg.n_embd as usize;
+                let g_name = pfx("ffn_gate_shexp.weight");
+                let u_name = pfx("ffn_up_shexp.weight");
+                let r0 = b_rank * lsh;
+                let w_sh_gu = if let Some(merged) = QscLinear::upload_merged_rows(
+                    ctx,
+                    sc,
+                    &[(&g_name, r0, lsh), (&u_name, r0, lsh)],
+                    h,
+                    None,
+                    b_dn,
+                )? {
+                    QscPair::Merged(merged)
+                } else {
+                    QscPair::Split(
+                        QscLinear::upload_submatrix(ctx, sc, &g_name, r0, lsh, 0, h, None, b_dn)?,
+                        QscLinear::upload_submatrix(ctx, sc, &u_name, r0, lsh, 0, h, None, b_dn)?,
+                    )
+                };
                 (
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_gate_shexp.weight"), b_rank * lsh, lsh, 0, h, None, b_dn)?,
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_up_shexp.weight"), b_rank * lsh, lsh, 0, h, None, b_dn)?,
-                    QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_down_shexp.weight"), 0, h, b_rank * lsh, lsh, None, b_dn)?,
+                    w_sh_gu,
+                    QscLinear::upload_submatrix(ctx, sc, &pfx("ffn_down_shexp.weight"), 0, h, r0, lsh, None, b_dn)?,
                 )
             };
 
@@ -1380,8 +1451,7 @@ impl Qwen4Weights {
                 w_router,
                 experts,
                 shexp_gate_w,
-                w_sh_gate,
-                w_sh_up,
+                w_sh_gu,
                 w_sh_down,
             })
         };
@@ -1666,7 +1736,7 @@ impl Q4Scratch {
             d_xn_bf16: alloc(max_rows * hc_dim * 2)?,
             d_xn_q8: alloc(max_rows * hc_dim)?,
             d_xn_ds: alloc(max_rows * (hc_dim / 16) * 8)?,
-            d_lo_inj: alloc(max_rows * (lr + hc) * 4)?,
+            d_lo_inj: alloc((max_rows * (lr + hc)).max(4 * (lr + hc)) * 4)?,
             d_inject_w: alloc(max_rows * hc * 4)?,
             d_lo_bf16: alloc(max_rows * lr * 2)?,
             d_lo_q8: alloc(max_rows * lr)?,
@@ -1686,7 +1756,7 @@ impl Q4Scratch {
             d_attn_ds: alloc((attn_dim_max / 16).max(1) * 8)?,
             d_attn_out: alloc(max_rows * e * 4)?,
             d_q_gate: alloc(q_gate_elems * 4)?,
-            d_k_in: alloc(kv_in_elems * 4)?,
+            d_k_in: alloc(2 * kv_in_elems * 4)?,
             d_v_in: alloc(kv_in_elems * 4)?,
             d_q_buf: alloc(q_buf_elems * 4)?,
             d_gate_buf: alloc(q_buf_elems * 4)?,
@@ -1704,7 +1774,7 @@ impl Q4Scratch {
             d_mid_q8: alloc(mid_elems)?,
             d_mid_ds: alloc((mid_elems / 16).max(1) * 8)?,
             d_exp_partials: alloc(max_rows * top_k * e * 4)?,
-            d_sh_gate: alloc(sh_elems * 4)?,
+            d_sh_gate: alloc(2 * sh_elems * 4)?,
             d_sh_up: alloc(sh_elems * 4)?,
             d_sh_bf16: alloc(sh_elems * 2)?,
             d_sh_q8: alloc(sh_elems)?,
@@ -2385,6 +2455,13 @@ impl Qwen4Cuda {
         Some((self.scratch.d_exp_partials.ptr(), self.scratch.d_exp_partials.len()))
     }
 
+    #[inline]
+    fn lcfg<'a>(&self, grid: [u32; 3], block: [u32; 3], stream: &'a Stream, m: usize) -> LaunchConfig<'a> {
+        let mut cfg = LaunchConfig::new(grid, block, stream);
+        cfg.pdl = m <= 4 && qsc_pdl_enabled();
+        cfg
+    }
+
     fn launch_hc_mix(
         &self,
         m: usize,
@@ -2415,23 +2492,40 @@ impl Qwen4Cuda {
                 ..Default::default()
             };
             unsafe {
-                self.kernels.launch("q4_hc_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut hn)?;
+                self.kernels.launch("q4_hc_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut hn)?;
             }
         }
 
-        w_down.launch_prequant_ex(
-            &self.kernels,
-            &self.stream,
-            self.scratch.d_xn_bf16.ptr(),
-            self.scratch.d_xn_q8.ptr(),
-            self.scratch.d_xn_ds.ptr(),
-            self.scratch.d_lo_inj.ptr(),
-            m,
-            1,
-            0.0,
-            0,
-            self.splitk_scratch(),
-        )?;
+        let mut hc_sk = 1i32;
+        if m == 1 && self.kernels.sm_count >= 128 && w_down.cols >= 4096 {
+            let sk_try = 2usize;
+            if w_down.try_launch_m1_splitk(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr(),
+                self.scratch.d_xn_q8.ptr(),
+                self.scratch.d_xn_ds.ptr(),
+                self.scratch.d_lo_inj.ptr(),
+                sk_try,
+            )? {
+                hc_sk = sk_try as i32;
+            }
+        }
+        if hc_sk <= 1 {
+            w_down.launch_prequant_ex(
+                &self.kernels,
+                &self.stream,
+                self.scratch.d_xn_bf16.ptr(),
+                self.scratch.d_xn_q8.ptr(),
+                self.scratch.d_xn_ds.ptr(),
+                self.scratch.d_lo_inj.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                self.splitk_scratch(),
+            )?;
+        }
 
         let mut hlo = Q4HcArgs {
             sub_in: self.scratch.d_lo_inj.ptr(),
@@ -2443,12 +2537,12 @@ impl Qwen4Cuda {
             hc,
             low_rank: lr,
             stride: w_down.rows as i32,
-            flags: i32::from(has_inject),
+            flags: i32::from(has_inject) | (if hc_sk > 1 { hc_sk << 8 } else { 0 }),
             inv_hc,
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_hc_lo_silu_q8", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut hlo)?;
+            self.kernels.launch("q4_hc_lo_silu_q8", &self.lcfg([1, m as u32, 1], [256, 1, 1], &self.stream, m), &mut hlo)?;
         }
 
         w_up.launch_prequant_ex(
@@ -2479,7 +2573,7 @@ impl Qwen4Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_hc_gate_mix_q8", &LaunchConfig::new([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream), &mut hgm)
+            self.kernels.launch("q4_hc_gate_mix_q8", &self.lcfg([(e as u32).div_ceil(256), m as u32, 1], [256, 1, 1], &self.stream, m), &mut hgm)
         }
     }
 
@@ -2702,8 +2796,8 @@ impl Qwen4Cuda {
                 };
                 if m == 1 && ds == 128 {
                     unsafe {
-                        self.kernels.launch("q4_gdn_prep_m1", &LaunchConfig::new([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut ga)?;
-                        self.kernels.launch("q4_gdn_state_norm_gate_m1", &LaunchConfig::new([nv as u32, 1, 1], [512, 1, 1], &self.stream), &mut ga)?;
+                        self.kernels.launch("q4_gdn_prep_m1", &self.lcfg([(2 * nk + nv + 1) as u32, 1, 1], [128, 1, 1], &self.stream, 1), &mut ga)?;
+                        self.kernels.launch("q4_gdn_state_norm_gate_m1", &self.lcfg([nv as u32, 1, 1], [512, 1, 1], &self.stream, 1), &mut ga)?;
                     }
                 } else {
                     let use_chunk_tc = m >= 16 && ds == 128;
@@ -2753,33 +2847,54 @@ impl Qwen4Cuda {
                     self.splitk_scratch(),
                 )?;
             }
-            DevMixer::Qsa { qsa_idx, w_q, w_k, w_v, qk_norms, w_idx_q, w_idx_k, idx_norms, w_out } => {
-                w_k.launch_prequant_ex(
-                    &self.kernels,
-                    &self.stream,
-                    self.scratch.d_cur_bf16.ptr(),
-                    self.scratch.d_cur_q8.ptr(),
-                    self.scratch.d_cur_ds.ptr(),
-                    self.scratch.d_k_in.ptr(),
-                    m,
-                    1,
-                    0.0,
-                    0,
-                    self.splitk_scratch(),
-                )?;
-                w_v.launch_prequant_ex(
-                    &self.kernels,
-                    &self.stream,
-                    self.scratch.d_cur_bf16.ptr(),
-                    self.scratch.d_cur_q8.ptr(),
-                    self.scratch.d_cur_ds.ptr(),
-                    self.scratch.d_v_in.ptr(),
-                    m,
-                    1,
-                    0.0,
-                    0,
-                    self.splitk_scratch(),
-                )?;
+            DevMixer::Qsa { qsa_idx, w_q, w_kv, qk_norms, w_idx_q, w_idx_k, idx_norms, w_out } => {
+                let kv_merged = match w_kv {
+                    QscPair::Merged(w) => {
+                        w.launch_prequant_ex(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_cur_bf16.ptr(),
+                            self.scratch.d_cur_q8.ptr(),
+                            self.scratch.d_cur_ds.ptr(),
+                            self.scratch.d_k_in.ptr(),
+                            m,
+                            1,
+                            0.0,
+                            0,
+                            self.splitk_scratch(),
+                        )?;
+                        true
+                    }
+                    QscPair::Split(w_k, w_v) => {
+                        w_k.launch_prequant_ex(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_cur_bf16.ptr(),
+                            self.scratch.d_cur_q8.ptr(),
+                            self.scratch.d_cur_ds.ptr(),
+                            self.scratch.d_k_in.ptr(),
+                            m,
+                            1,
+                            0.0,
+                            0,
+                            self.splitk_scratch(),
+                        )?;
+                        w_v.launch_prequant_ex(
+                            &self.kernels,
+                            &self.stream,
+                            self.scratch.d_cur_bf16.ptr(),
+                            self.scratch.d_cur_q8.ptr(),
+                            self.scratch.d_cur_ds.ptr(),
+                            self.scratch.d_v_in.ptr(),
+                            m,
+                            1,
+                            0.0,
+                            0,
+                            self.splitk_scratch(),
+                        )?;
+                        false
+                    }
+                };
                 w_idx_k.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
@@ -2835,7 +2950,7 @@ impl Qwen4Cuda {
                 let mut qa_prep = Q4QsaArgs {
                     q_gate: self.scratch.d_q_gate.ptr(),
                     k_in: self.scratch.d_k_in.ptr(),
-                    v_in: self.scratch.d_v_in.ptr(),
+                    v_in: if kv_merged { 0 } else { self.scratch.d_v_in.ptr() },
                     qk_norms: qk_norms.ptr(),
                     q_out: self.scratch.d_q_buf.ptr(),
                     gate_out: self.scratch.d_gate_buf.ptr(),
@@ -2874,8 +2989,8 @@ impl Qwen4Cuda {
                 qa_idx.layer = *qsa_idx as i32;
 
                 unsafe {
-                    self.kernels.launch("q4_qsa_prep", &LaunchConfig::new([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                    self.kernels.launch("q4_qsa_idx_prep", &LaunchConfig::new([(idx_h + 1) as u32, 1, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
+                    self.kernels.launch("q4_qsa_prep", &self.lcfg([(nh + nkv) as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
+                    self.kernels.launch("q4_qsa_idx_prep", &self.lcfg([(idx_h + 1) as u32, 1, 1], [128, 1, 1], &self.stream, m), &mut qa_idx)?;
                 }
                 if kv_only {
                     return Ok(());
@@ -2900,8 +3015,8 @@ impl Qwen4Cuda {
                         }
                     } else {
                         unsafe {
-                            self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([max_pool.div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
-                            self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            self.kernels.launch("q4_qsa_idx_score", &self.lcfg([max_pool.div_ceil(8), 1, 1], [256, 1, 1], &self.stream, m), &mut qa_idx)?;
+                            self.kernels.launch("q4_qsa_idx_topk", &self.lcfg([1, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_idx)?;
                         }
                     }
                 }
@@ -2913,11 +3028,11 @@ impl Qwen4Cuda {
                     } else if m > 4 && gqa_rep <= 8 {
                         self.kernels.launch("q4_qsa_sparse_prefill_tc", &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
-                        self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_decode_gqa_part", &self.lcfg([nkv as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &self.lcfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
                     } else {
-                        self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
-                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_splitk_part", &self.lcfg([nh as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &self.lcfg([nh as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut qa_prep)?;
                     }
                 }
                 w_out.launch_prequant_ex(
@@ -2973,7 +3088,7 @@ impl Qwen4Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_hc_combine_norm_q8", &LaunchConfig::new([hc as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut cn)?;
+            self.kernels.launch("q4_hc_combine_norm_q8", &self.lcfg([hc as u32, m as u32, 1], [256, 1, 1], &self.stream, m), &mut cn)?;
         }
         self.launch_hc_mix(m, res_ptr, blk.hc_ffn_norm.ptr(), &blk.w_hc_ffn_down, &blk.w_hc_ffn_up, true, true)?;
 
@@ -2999,30 +3114,50 @@ impl Qwen4Cuda {
             0,
             self.splitk_scratch(),
         )?;
-        blk.w_sh_gate.launch_prequant(
-            &self.kernels,
-            sh_stream,
-            self.scratch.d_cur_bf16.ptr(),
-            self.scratch.d_cur_q8.ptr(),
-            self.scratch.d_cur_ds.ptr(),
-            self.scratch.d_sh_gate.ptr(),
-            m,
-            1,
-            0.0,
-            0,
-        )?;
-        blk.w_sh_up.launch_prequant(
-            &self.kernels,
-            sh_stream,
-            self.scratch.d_cur_bf16.ptr(),
-            self.scratch.d_cur_q8.ptr(),
-            self.scratch.d_cur_ds.ptr(),
-            self.scratch.d_sh_up.ptr(),
-            m,
-            1,
-            0.0,
-            0,
-        )?;
+        let sh_merged = match &blk.w_sh_gu {
+            QscPair::Merged(w) => {
+                w.launch_prequant(
+                    &self.kernels,
+                    sh_stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_sh_gate.ptr(),
+                    m,
+                    1,
+                    0.0,
+                    0,
+                )?;
+                true
+            }
+            QscPair::Split(w_sh_gate, w_sh_up) => {
+                w_sh_gate.launch_prequant(
+                    &self.kernels,
+                    sh_stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_sh_gate.ptr(),
+                    m,
+                    1,
+                    0.0,
+                    0,
+                )?;
+                w_sh_up.launch_prequant(
+                    &self.kernels,
+                    sh_stream,
+                    self.scratch.d_cur_bf16.ptr(),
+                    self.scratch.d_cur_q8.ptr(),
+                    self.scratch.d_cur_ds.ptr(),
+                    self.scratch.d_sh_up.ptr(),
+                    m,
+                    1,
+                    0.0,
+                    0,
+                )?;
+                false
+            }
+        };
 
         let sh_inter = b_cfg.n_ff_shexp as usize;
         let mut ma = Q4MoeArgs {
@@ -3032,7 +3167,7 @@ impl Qwen4Cuda {
             expert_offsets: self.scratch.d_eoff.ptr(),
             dst2src: self.scratch.d_dst2src.ptr(),
             sh_gate: self.scratch.d_sh_gate.ptr(),
-            sh_up: self.scratch.d_sh_up.ptr(),
+            sh_up: if sh_merged { 0 } else { self.scratch.d_sh_up.ptr() },
             sh_bf16: self.scratch.d_sh_bf16.ptr(),
             sh_q8: self.scratch.d_sh_q8.ptr(),
             sh_ds: self.scratch.d_sh_ds.ptr(),
@@ -3052,7 +3187,7 @@ impl Qwen4Cuda {
             route_scale: self.full_cfg.expert_weights_scale,
         };
         unsafe {
-            self.kernels.launch("q4_swiglu_q8", &LaunchConfig::new([(sh_inter as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream), &mut ma)?;
+            self.kernels.launch("q4_swiglu_q8", &self.lcfg([(sh_inter as u32).div_ceil(256), m as u32, 1], [256, 1, 1], sh_stream, m), &mut ma)?;
         }
         blk.w_sh_down.launch_prequant(
             &self.kernels,
@@ -3074,7 +3209,7 @@ impl Qwen4Cuda {
                 self.kernels.launch("q4_router_top8_stage1", &LaunchConfig::new([(m as u32).div_ceil(8), 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
                 self.kernels.launch("q4_router_top8_stage2", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
             } else {
-                self.kernels.launch("q4_router_top8_softmax", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut ma)?;
+                self.kernels.launch("q4_router_top8_softmax", &self.lcfg([1, 1, 1], [256, 1, 1], &self.stream, m), &mut ma)?;
             }
         }
 
@@ -3101,8 +3236,14 @@ impl Qwen4Cuda {
         }
 
         unsafe {
-            let comb_tpb: u32 = if e >= 2048 { 512 } else { 256 };
-            self.kernels.launch("q4_moe_shexp_combine", &LaunchConfig::new([1, m as u32, 1], [comb_tpb, 1, 1], &self.stream), &mut ma)?;
+            let (comb_gx, comb_tpb): (u32, u32) = if m <= 4 && e >= 2048 {
+                (4, 128)
+            } else if e >= 2048 {
+                (1, 512)
+            } else {
+                (1, 256)
+            };
+            self.kernels.launch("q4_moe_shexp_combine", &self.lcfg([comb_gx, m as u32, 1], [comb_tpb, 1, 1], &self.stream, m), &mut ma)?;
         }
 
         // AllReduce #2 (MoE + ShExp combined output at TP=2) + HC Combine
@@ -3156,7 +3297,7 @@ impl Qwen4Cuda {
             ..Default::default()
         };
         unsafe {
-            self.kernels.launch("q4_embed_broadcast_hc", &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream), &mut emb)?;
+            self.kernels.launch("q4_embed_broadcast_hc", &self.lcfg([m as u32, 1, 1], [256, 1, 1], &self.stream, m), &mut emb)?;
         }
 
         for (il, blk) in self.weights.blocks.iter().enumerate() {
@@ -3296,8 +3437,8 @@ impl Qwen4Cuda {
                 _pad: 0,
             };
             unsafe {
-                self.kernels.launch("q4_argmax_stage1", &LaunchConfig::new([num_parts as u32, tail_rows as u32, 1], [256, 1, 1], &self.stream), &mut aa)?;
-                self.kernels.launch("q4_argmax_stage2", &LaunchConfig::new([1, tail_rows as u32, 1], [64, 1, 1], &self.stream), &mut aa)
+                self.kernels.launch("q4_argmax_stage1", &self.lcfg([num_parts as u32, tail_rows as u32, 1], [256, 1, 1], &self.stream, tail_rows), &mut aa)?;
+                self.kernels.launch("q4_argmax_stage2", &self.lcfg([1, tail_rows as u32, 1], [64, 1, 1], &self.stream, tail_rows), &mut aa)
             }
         }
     }
@@ -3690,7 +3831,7 @@ impl Qwen4Cuda {
         let cap_hc_out = self.scratch.d_delta_out.len() / (hc_dim * 4).max(1);
         let eh_row_bytes = align256(hc * 2 * e * 2) + align256(hc * 2 * e) + align256(hc * (2 * e / 16).max(1) * 8);
         let cap_eh = self.scratch.d_qkvz.len() / eh_row_bytes.max(1);
-        let cap_kv = self.scratch.d_k_in.len() / (full_nkv * hd * 4).max(1);
+        let cap_kv = self.scratch.d_k_in.len() / (2 * full_nkv * hd * 4).max(1);
         let sub_m = cap_hc_out.min(cap_eh).min(cap_kv).min(256);
 
         if sub_m < 2 || take < 2 {
