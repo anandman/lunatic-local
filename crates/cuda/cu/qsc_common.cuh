@@ -106,6 +106,18 @@ struct QscScreenArgs {
 };
 static_assert(sizeof(QscScreenArgs) == 104, "QscScreenArgs ABI mismatch");
 
+struct QscSplitKReduceArgs {
+    const float* partials;
+    void* out;
+    int32_t total_elems;
+    int32_t split_k;
+    int32_t mode;
+    int32_t unpadded_n;
+    int32_t n;
+    float softcap;
+};
+static_assert(sizeof(QscSplitKReduceArgs) == 40, "QscSplitKReduceArgs ABI mismatch");
+
 LF_DEV uint16_t qsc_u16_ua(const uint8_t* p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }

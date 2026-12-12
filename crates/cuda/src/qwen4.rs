@@ -2139,6 +2139,11 @@ impl Qwen4Cuda {
 
     // ======================= Core Device Body Launchers =======================
 
+    #[inline]
+    fn splitk_scratch(&self) -> Option<(u64, usize)> {
+        Some((self.scratch.d_exp_partials.ptr(), self.scratch.d_exp_partials.len()))
+    }
+
     fn launch_hc_mix(
         &self,
         m: usize,
@@ -2173,7 +2178,7 @@ impl Qwen4Cuda {
             }
         }
 
-        w_down.launch_prequant(
+        w_down.launch_prequant_ex(
             &self.kernels,
             &self.stream,
             self.scratch.d_xn_bf16.ptr(),
@@ -2184,6 +2189,7 @@ impl Qwen4Cuda {
             1,
             0.0,
             0,
+            self.splitk_scratch(),
         )?;
 
         let mut hlo = Q4HcArgs {
@@ -2204,7 +2210,7 @@ impl Qwen4Cuda {
             self.kernels.launch("q4_hc_lo_silu_q8", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut hlo)?;
         }
 
-        w_up.launch_prequant(
+        w_up.launch_prequant_ex(
             &self.kernels,
             &self.stream,
             self.scratch.d_lo_bf16.ptr(),
@@ -2215,6 +2221,7 @@ impl Qwen4Cuda {
             1,
             0.0,
             0,
+            self.splitk_scratch(),
         )?;
 
         let mut hgm = Q4HcArgs {
@@ -2307,7 +2314,7 @@ impl Qwen4Cuda {
             let _ = ple_k_dim;
             let ple_tp = ple_w.sharded_k && tp_ep.is_some();
             let ple_mode = if ple_tp { 0 } else { 1 }; // BF16 partials for TP=2 AllReduce, F32 for TP=1!
-            ple_w.w_key.launch_prequant(
+            ple_w.w_key.launch_prequant_ex(
                 &self.kernels,
                 &self.stream,
                 self.scratch.d_ple_emb_bf16.ptr(),
@@ -2318,8 +2325,9 @@ impl Qwen4Cuda {
                 ple_mode,
                 0.0,
                 0,
+                self.splitk_scratch(),
             )?;
-            ple_w.w_val.launch_prequant(
+            ple_w.w_val.launch_prequant_ex(
                 &self.kernels,
                 &self.stream,
                 self.scratch.d_ple_emb_bf16.ptr(),
@@ -2330,6 +2338,7 @@ impl Qwen4Cuda {
                 ple_mode,
                 0.0,
                 0,
+                self.splitk_scratch(),
             )?;
             if ple_tp {
                 let ep = tp_ep.unwrap();
@@ -2394,7 +2403,7 @@ impl Qwen4Cuda {
         let mixer_out_mode = if tp_ep.is_some() { 0 } else { 1 }; // BF16 partial for TP=2 AllReduce, F32 for TP=1!
         match &blk.mixer {
             DevMixer::Gdn { gdn_idx, w_qkvz, w_ba, conv_w, ssm_dt, ssm_a, ssm_norm, w_out } => {
-                w_qkvz.launch_prequant(
+                w_qkvz.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_bf16.ptr(),
@@ -2405,8 +2414,9 @@ impl Qwen4Cuda {
                     1,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
-                w_ba.launch_prequant(
+                w_ba.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_bf16.ptr(),
@@ -2417,6 +2427,7 @@ impl Qwen4Cuda {
                     1,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
                 let nk = b_cfg.n_group as i32;
                 let nv = b_cfg.dt_rank as i32;
@@ -2487,7 +2498,7 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_gdn_norm_gate_q8", &LaunchConfig::new([nv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut ga)?;
                     }
                 }
-                w_out.launch_prequant(
+                w_out.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_attn_bf16.ptr(),
@@ -2498,10 +2509,11 @@ impl Qwen4Cuda {
                     mixer_out_mode,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
             }
             DevMixer::Qsa { qsa_idx, w_q, w_k, w_v, qk_norms, w_idx_q, w_idx_k, idx_norms, w_out } => {
-                w_k.launch_prequant(
+                w_k.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_bf16.ptr(),
@@ -2512,8 +2524,9 @@ impl Qwen4Cuda {
                     1,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
-                w_v.launch_prequant(
+                w_v.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_bf16.ptr(),
@@ -2524,8 +2537,9 @@ impl Qwen4Cuda {
                     1,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
-                w_idx_k.launch_prequant(
+                w_idx_k.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_cur_bf16.ptr(),
@@ -2536,9 +2550,10 @@ impl Qwen4Cuda {
                     1,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
                 if !kv_only {
-                    w_q.launch_prequant(
+                    w_q.launch_prequant_ex(
                         &self.kernels,
                         &self.stream,
                         self.scratch.d_cur_bf16.ptr(),
@@ -2549,8 +2564,9 @@ impl Qwen4Cuda {
                         1,
                         0.0,
                         0,
+                        self.splitk_scratch(),
                     )?;
-                    w_idx_q.launch_prequant(
+                    w_idx_q.launch_prequant_ex(
                         &self.kernels,
                         &self.stream,
                         self.scratch.d_cur_bf16.ptr(),
@@ -2561,6 +2577,7 @@ impl Qwen4Cuda {
                         1,
                         0.0,
                         0,
+                        self.splitk_scratch(),
                     )?;
                 }
 
@@ -2642,7 +2659,7 @@ impl Qwen4Cuda {
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     }
                 }
-                w_out.launch_prequant(
+                w_out.launch_prequant_ex(
                     &self.kernels,
                     &self.stream,
                     self.scratch.d_attn_bf16.ptr(),
@@ -2653,6 +2670,7 @@ impl Qwen4Cuda {
                     mixer_out_mode,
                     0.0,
                     0,
+                    self.splitk_scratch(),
                 )?;
             }
         }
@@ -2707,7 +2725,7 @@ impl Qwen4Cuda {
         } else {
             &self.stream
         };
-        blk.w_router.launch_prequant(
+        blk.w_router.launch_prequant_ex(
             &self.kernels,
             &self.stream,
             self.scratch.d_cur_bf16.ptr(),
@@ -2718,6 +2736,7 @@ impl Qwen4Cuda {
             1,
             0.0,
             0,
+            self.splitk_scratch(),
         )?;
         blk.w_sh_gate.launch_prequant(
             &self.kernels,

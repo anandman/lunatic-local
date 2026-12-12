@@ -690,3 +690,81 @@ fn qwen4_hc_ple_gdn_qsa_router_kernels_match_cpu_reference() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn qwen4_qsa_idx_topk_deterministic_ties_and_sorted() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else {
+        return Ok(());
+    };
+    let n_pool = 1024usize;
+    let top_blk = 128usize;
+    let ctx_len = n_pool * 4;
+    let m = 2usize;
+
+    // Row 0: 60 strictly above pivot (2.0), 300 exact ties at pivot (1.0), rest 0.0
+    // Row 1: 40 strictly above pivot (3.5), rest ALL 0.0 (zero-pivot tie case!)
+    let mut scores = vec![0.0f32; m * n_pool];
+    let mut want0 = Vec::new();
+    for i in 0..60usize {
+        let b = (i * 17 + 5) % n_pool;
+        scores[b] = 2.0;
+        want0.push(b as u32);
+    }
+    let mut ties0 = Vec::new();
+    for b in 0..n_pool {
+        if scores[b] == 0.0 && b % 3 == 0 && ties0.len() < 300 {
+            scores[b] = 1.0;
+            ties0.push(b as u32);
+        }
+    }
+    want0.extend_from_slice(&ties0[..(top_blk - want0.len())]);
+    want0.sort_unstable();
+
+    let mut want1 = Vec::new();
+    for i in 0..40usize {
+        let b = (i * 23 + 11) % n_pool;
+        scores[n_pool + b] = 3.5;
+        want1.push(b as u32);
+    }
+    for b in 0..n_pool {
+        if want1.len() >= top_blk {
+            break;
+        }
+        if scores[n_pool + b] == 0.0 {
+            want1.push(b as u32);
+        }
+    }
+    want1.sort_unstable();
+
+    let d_scores = DeviceBuffer::alloc(&ctx, scores.len() * 4)?;
+    d_scores.write(0, bytemuck::cast_slice(&scores))?;
+    let d_sel = DeviceBuffer::alloc(&ctx, m * top_blk * 4)?;
+    let d_frame = DeviceBuffer::alloc(&ctx, 16)?;
+    let frame = [(ctx_len - 2) as u32, 0u32, 1u32, 0u32];
+    d_frame.write(0, bytemuck::cast_slice(&frame))?;
+
+    let mut qa = Q4QsaArgs {
+        idx_scores: d_scores.ptr(),
+        idx_sel: d_sel.ptr(),
+        frame: d_frame.ptr(),
+        m: m as i32,
+        ctx: ctx_len as i32,
+        top_blk: top_blk as i32,
+        ..Default::default()
+    };
+
+    for rep in 0..10 {
+        d_sel.zero()?;
+        unsafe {
+            kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &stream), &mut qa)?;
+        }
+        stream.synchronize()?;
+        let mut got = vec![0u32; m * top_blk];
+        d_sel.read(0, bytemuck::cast_slice_mut(&mut got))?;
+        let r0 = &got[..top_blk];
+        let r1 = &got[top_blk..];
+        assert_eq!(r0, want0.as_slice(), "rep {rep} row 0 non-deterministic or unsorted");
+        assert_eq!(r1, want1.as_slice(), "rep {rep} row 1 (zero-pivot ties) non-deterministic or unsorted");
+    }
+    Ok(())
+}

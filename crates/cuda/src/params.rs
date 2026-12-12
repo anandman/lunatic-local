@@ -843,6 +843,7 @@ impl_kargs!(
     QscQuantXArgs,
     QscMoeArgs,
     QscScreenArgs,
+    QscSplitKReduceArgs,
     Tp2StepArgs,
     Tp2AllReduceArgs,
     Tp2VocabRedArgs,
@@ -1084,6 +1085,20 @@ pub struct QscScreenArgs {
     pub vocab_off: i32,
 }
 const _: () = assert!(std::mem::size_of::<QscScreenArgs>() == 104);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QscSplitKReduceArgs {
+    pub partials: DPtr,    // const f32* [split_k, total_elems]
+    pub out: DPtr,         // bf16* (mode=0) or f32* (mode=1,2) [total_elems]
+    pub total_elems: i32,  // m * n
+    pub split_k: i32,
+    pub mode: i32,
+    pub unpadded_n: i32,
+    pub n: i32,
+    pub softcap: f32,
+}
+const _: () = assert!(std::mem::size_of::<QscSplitKReduceArgs>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

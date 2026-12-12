@@ -1926,14 +1926,18 @@ LF_KERNEL(q4_qsa_idx_score, Q4QsaArgs) {
     }
 }
 
-// O(N) 3-Pass FP16 Radix Top-K block selector (`K = top_blk = 512`).
+// O(N) 3-Pass FP16 Radix Top-K block selector (`K = top_blk = 512`), 100% deterministic & strictly ascending!
 // `grid = [1, M, 1], block = [256, 1, 1]`.
 LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     __shared__ uint32_t sm_hist[256];
     __shared__ uint32_t sm_piv_hi;
     __shared__ uint32_t sm_rem_hi;
     __shared__ uint32_t sm_piv_u16;
-    __shared__ uint32_t sm_wr;
+    __shared__ uint32_t sm_rem_eq;
+    __shared__ uint32_t sm_wcnt[8];
+    __shared__ uint32_t sm_woff[8];
+    __shared__ uint32_t sm_eq_cnt[8];
+    __shared__ uint32_t sm_eq_off[8];
 
     int m = (int)blockIdx.y;
     if (m >= a.m) return;
@@ -1943,6 +1947,8 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
     if (n_pool <= top_k) return;
 
     int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int max_pool = a.ctx >> 2;
     const float* scores = a.idx_scores + (int64_t)m * max_pool;
 
@@ -1990,28 +1996,63 @@ LF_KERNEL(q4_qsa_idx_topk, Q4QsaArgs) {
             acc += c;
         }
         sm_piv_u16 = (piv_hi << 7) | piv_lo;
-        sm_wr = 0u;
+        sm_rem_eq = rem_hi - acc;
     }
     __syncthreads();
     uint32_t piv = sm_piv_u16;
+    uint32_t rem_eq = sm_rem_eq;
     uint32_t* dst = a.idx_sel + (int64_t)m * top_k;
 
-    for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
-        uint32_t h16 = (uint32_t)(__half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu);
-        if (h16 > piv) {
-            uint32_t idx = atomicAdd(&sm_wr, 1u);
-            if (idx < top_k) dst[idx] = b;
-        }
-    }
-    __syncthreads();
-    if (sm_wr < top_k) {
-        for (uint32_t b = (uint32_t)tid; b < n_pool; b += 256u) {
-            uint32_t h16 = (uint32_t)(__half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu);
-            if (h16 == piv) {
-                uint32_t idx = atomicAdd(&sm_wr, 1u);
-                if (idx < top_k) dst[idx] = b;
+    // Single ascending pass: deterministic lowest-index tie-breaking + strictly sorted ascending output!
+    uint32_t wr = 0u;
+    uint32_t eq_seen = 0u;
+    uint32_t lane_mask = (1u << lane) - 1u;
+    for (uint32_t base = 0u; base < n_pool && wr < top_k; base += 256u) {
+        uint32_t b = base + (uint32_t)tid;
+        bool in_b = (b < n_pool);
+        uint32_t h16 = in_b ? (uint32_t)(__half_as_ushort(__float2half(fmaxf(scores[b], 0.f))) & 0x7FFFu) : 0u;
+        bool is_gt = in_b && (h16 > piv);
+        bool is_eq = in_b && (h16 == piv);
+
+        uint32_t eq_m = __ballot_sync(0xffffffffu, is_eq);
+        if (lane == 0) sm_eq_cnt[wid] = __popc(eq_m);
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t c = (lane < 8) ? sm_eq_cnt[lane] : 0u;
+            uint32_t s = c;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
+                if (lane >= off) s += prev;
             }
+            if (lane < 8) sm_eq_off[lane] = s - c;
         }
+        __syncthreads();
+        uint32_t eq_rank = eq_seen + sm_eq_off[wid] + (uint32_t)__popc(eq_m & lane_mask);
+        uint32_t chunk_eq = sm_eq_off[7] + sm_eq_cnt[7];
+        bool take = is_gt || (is_eq && eq_rank < rem_eq);
+
+        uint32_t tk_m = __ballot_sync(0xffffffffu, take);
+        if (lane == 0) sm_wcnt[wid] = __popc(tk_m);
+        __syncthreads();
+        if (wid == 0) {
+            uint32_t c = (lane < 8) ? sm_wcnt[lane] : 0u;
+            uint32_t s = c;
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                uint32_t prev = __shfl_up_sync(0xffffffffu, s, off);
+                if (lane >= off) s += prev;
+            }
+            if (lane < 8) sm_woff[lane] = s - c;
+        }
+        __syncthreads();
+        if (take) {
+            uint32_t out_idx = wr + sm_woff[wid] + (uint32_t)__popc(tk_m & lane_mask);
+            if (out_idx < top_k) dst[out_idx] = b;
+        }
+        wr += sm_woff[7] + sm_wcnt[7];
+        eq_seen += chunk_eq;
+        __syncthreads();
     }
 }
 

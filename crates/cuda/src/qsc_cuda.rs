@@ -1,7 +1,7 @@
 //! Canonical `.qsc` sidecar CUDA tensor uploaders, boundary-safe `TP=2` row/col slicers,
 //! and `dp4a` / `IMMA.16816` (`284 TOPS` on RTX 3090) kernel launchers.
 
-use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs};
+use crate::params::{QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs, QscSplitKReduceArgs};
 use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::weights::{upload_bytes, upload_f32s};
 use anyhow::{ensure, Context as _, Result};
@@ -584,10 +584,12 @@ impl QscLinear {
     }
 
     /// Shared prefill Tensor-Core helper:
-    /// 1. Full-rate `284 TOPS` double-buffered `IMMA.16832.S32.S8` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`)
-    ///    for 32-elem-subblock quantized formats (`IQ4_XS`, `Q4_K`, `Q5_K`, `Q8_0`) — 4x RTX 3090 peak vs BF16-F32!
+    /// 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128`, L2-swizzled `[gm, gn, split_k]`)
+    ///    for 32-elem-subblock quantized formats (`IQ4_XS`, `Q4_K`, `Q5_K`, `Q8_0`).
     /// 2. Exact FP32-accumulated `HMMA.16816.F32.BF16` (`128x128x64`, L2-swizzled `[gm, gn, split_k]`) for
-    ///    16-elem-subblock / dense formats (`NVFP4`, `Q6_K`, `BF16`, `F16`, `F32`) with zero overflow!
+    ///    16-elem-subblock / dense formats (`NVFP4`, `Q6_K`, `BF16`, `F16`, `F32`) with zero overflow.
+    /// When `split_k > 1`, writes contiguous partial planes into `splitk_scratch` and reduces deterministically
+    /// via `qsc_splitk_reduce_f32` (zero FP32 `atomicAdd`); clamps `split_k = 1` when no scratch fits.
     #[allow(clippy::too_many_arguments)]
     fn try_launch_hmma_prefill(
         &self,
@@ -598,10 +600,52 @@ impl QscLinear {
         m: usize,
         mode: i32,
         mut la: QscLinearArgs,
+        splitk_scratch: Option<(u64, usize)>,
     ) -> Result<bool> {
         if m < 9 {
             return Ok(false);
         }
+        let clamp_sk = |raw_sk: u32| -> (u32, u64) {
+            if raw_sk <= 1 {
+                return (1, out_ptr);
+            }
+            let Some((sp_ptr, sp_bytes)) = splitk_scratch else {
+                return (1, out_ptr);
+            };
+            let plane_bytes = m.saturating_mul(self.rows).saturating_mul(4);
+            if plane_bytes == 0 || sp_ptr == 0 {
+                return (1, out_ptr);
+            }
+            let fit = (sp_bytes / plane_bytes).min(raw_sk as usize) as u32;
+            if fit > 1 {
+                (fit, sp_ptr)
+            } else {
+                (1, out_ptr)
+            }
+        };
+        let unpadded_n = la.unpadded_n;
+        let softcap = la.softcap;
+        let reduce_sk = |sp_ptr: u64, sk: u32| -> Result<()> {
+            let total = (m * self.rows) as i32;
+            let mut ra = QscSplitKReduceArgs {
+                partials: sp_ptr,
+                out: out_ptr,
+                total_elems: total,
+                split_k: sk as i32,
+                mode,
+                unpadded_n,
+                n: self.rows as i32,
+                softcap,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream),
+                    &mut ra,
+                )
+            }
+        };
+
         // 1. Full-rate `284 TOPS` `IMMA.16832.S32.S8` (`128x128x128` BK=128 magic-seeded zero-`I2FP`!)
         if la.x_is_q8 != 0 {
             let kimma32 = match self.canonical {
@@ -615,13 +659,15 @@ impl QscLinear {
                 let gn = (self.rows as u32).div_ceil(bn);
                 let gm = (m as u32).div_ceil(bm);
                 let max_sk = ((self.cols / 128) / 2).clamp(1, 8) as u32;
-                let split_k = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
-                if split_k > 1 {
-                    crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
-                }
-                la.mode = mode | ((split_k as i32) << 8);
+                let raw_sk = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
+                let (split_k, gemm_out) = clamp_sk(raw_sk);
+                la.out = gemm_out;
+                la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8);
                 unsafe {
                     kernels.launch(kname, &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;
+                }
+                if split_k > 1 {
+                    reduce_sk(gemm_out, split_k)?;
                 }
                 return Ok(true);
             }
@@ -650,16 +696,18 @@ impl QscLinear {
             let gn = (self.rows as u32).div_ceil(128);
             let gm = (m as u32).div_ceil(128);
             let max_sk = ((self.cols / 64) / 4).clamp(1, 4) as u32;
-            let split_k = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
-            if split_k > 1 {
-                crate::runtime::memset_zero_async(out_ptr, m * self.rows * 4, stream)?;
-            }
+            let raw_sk = compute_prefill_split_k(gn, gm, max_sk, kernels.sm_count, mode);
+            let (split_k, gemm_out) = clamp_sk(raw_sk);
             la.x = x_bf16_ptr;
             la.x_q8_ds = 0;
             la.x_is_q8 = 0;
-            la.mode = mode | ((split_k as i32) << 8);
+            la.out = gemm_out;
+            la.mode = (if split_k > 1 { 1 } else { mode }) | ((split_k as i32) << 8);
             unsafe {
                 kernels.launch(kname, &LaunchConfig::new([gm, gn, split_k], [256, 1, 1], stream), &mut la)?;
+            }
+            if split_k > 1 {
+                reduce_sk(gemm_out, split_k)?;
             }
             return Ok(true);
         }
@@ -668,6 +716,8 @@ impl QscLinear {
 
     /// Launch using already-quantized `Q8_1_16` `(x_q8_ptr, x_ds_ptr)` (plus `x_bf16_ptr` for scalar weights),
     /// eliminating redundant `qsc_quant_x_q8_1_16` launches when multiple projections share one input!
+    /// Uses `split_k = 1` (100% deterministic); call `launch_prequant_ex` with a dedicated scratch buffer
+    /// to enable deterministic Split-K on narrow/medium prefill projections.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_prequant(
         &self,
@@ -681,6 +731,38 @@ impl QscLinear {
         mode: i32,
         softcap: f32,
         unpadded_n: usize,
+    ) -> Result<()> {
+        self.launch_prequant_ex(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            x_q8_ptr,
+            x_ds_ptr,
+            out_ptr,
+            m,
+            mode,
+            softcap,
+            unpadded_n,
+            None,
+        )
+    }
+
+    /// Like `launch_prequant`, with an optional per-stream FP32 partial buffer `(ptr, bytes)` for
+    /// deterministic Split-K prefill reduction (`split_k` clamps cleanly to `1` if `None` or too small).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prequant_ex(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        x_q8_ptr: u64,
+        x_ds_ptr: u64,
+        out_ptr: u64,
+        m: usize,
+        mode: i32,
+        softcap: f32,
+        unpadded_n: usize,
+        splitk_scratch: Option<(u64, usize)>,
     ) -> Result<()> {
         if m == 0 || self.rows == 0 {
             return Ok(());
@@ -793,8 +875,8 @@ impl QscLinear {
             };
             unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
         } else {
-            // Pure `HMMA.16816.F32.BF16` prefill (L2-strip pure BF16 DB HMMA + Split-K for narrow matrices!)
-            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la)? {
+            // Pure `HMMA.16816.F32.BF16` / `IMMA.16832` prefill (deterministic Split-K via `splitk_scratch`)
+            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la, splitk_scratch)? {
                 return Ok(());
             }
             if m >= 64 {
@@ -839,8 +921,8 @@ impl QscLinear {
             return Ok(());
         }
         let is_scalar = matches!(self.canonical, Canonical::F32 | Canonical::F16 | Canonical::Bf16);
-        let (x_ptr, x_ds_ptr, x_is_q8) = if is_scalar {
-            (x_bf16_ptr, 0, 0)
+        let (x_q8_ptr, x_ds_ptr) = if is_scalar {
+            (0, 0)
         } else {
             ensure!(self.cols % 16 == 0, "QscLinear cols {} must be divisible by 16", self.cols);
             let mut qa = QscQuantXArgs {
@@ -857,129 +939,21 @@ impl QscLinear {
                     &mut qa,
                 )?;
             }
-            (q8_scratch.0, q8_scratch.1, 1)
+            (q8_scratch.0, q8_scratch.1)
         };
-
-        let mut la = QscLinearArgs {
-            codes: self.codes.ptr(),
-            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
-            x: x_ptr,
-            x_q8_ds: x_ds_ptr,
-            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
-            out: out_ptr,
-            m: m as i32,
-            n: self.rows as i32,
-            k: self.cols as i32,
-            fmt: self.fmt,
+        self.launch_prequant_ex(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            x_q8_ptr,
+            x_ds_ptr,
+            out_ptr,
+            m,
             mode,
             softcap,
-            unpadded_n: unpadded_n as i32,
-            x_is_q8,
-        };
-        if self.q6kp_lo2_off > 0 && m <= 4 && la.x_is_q8 != 0 {
-            let grid = [(self.rows as u32).div_ceil(4), 1, 1];
-            return unsafe {
-                kernels.launch("qsc_gemv_q6kp_m4", &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
-            };
-        }
-        if m <= 8 {
-            if is_scalar && x_bf16_ptr != 0 && (self.cols & 7) == 0 {
-                let k_sc = match self.canonical {
-                    Canonical::Bf16 => Some("qsc_gemv_bf16_m4"),
-                    Canonical::F32 => Some("qsc_gemv_f32_m4"),
-                    _ => None,
-                };
-                if let Some(kname) = k_sc {
-                    la.x = x_bf16_ptr;
-                    la.x_q8_ds = 0;
-                    la.x_is_q8 = 0;
-                    let grid = [(self.rows as u32).div_ceil(4), 1, 1];
-                    return unsafe {
-                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
-                    };
-                }
-            }
-            if m >= 5 && !is_scalar && la.x_is_q8 != 0 && self.rows >= 256 && self.rows <= 65536 {
-                let km8 = match self.canonical {
-                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m8"),
-                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m8"),
-                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m8"),
-                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma32_q8_m8"),
-                    _ => None,
-                };
-                if let Some(kname) = km8 {
-                    let gn = (self.rows as u32).div_ceil(64);
-                    la.mode = mode | (1 << 8);
-                    return unsafe {
-                        kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
-                    };
-                }
-            }
-            if m == 1 && !is_scalar && (self.cols & 31) == 0 && (self.rows >= 512 || (self.rows >= 256 && self.cols >= 2048)) {
-                let k2row = match self.canonical {
-                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemv_iq4xs_m1"),
-                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemv_nvfp4_m1"),
-                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemv_q4k_m1"),
-                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemv_q5k_m1"),
-                    Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemv_q6k_m1"),
-                    Canonical::Q8 => Some("qsc_gemv_q8_m1"),
-                    _ => None,
-                };
-                if let Some(kname) = k2row {
-                    let grid = [(self.rows as u32).div_ceil(8), 1, 1];
-                    return unsafe {
-                        kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la)
-                    };
-                }
-            }
-            let rows_per_cta: u32 = if !is_scalar && (self.cols & 31) == 0 {
-                let nb32 = self.cols / 32;
-                if nb32 <= 8 { 16 } else if nb32 <= 16 { 8 } else { 4 }
-            } else {
-                4
-            };
-            let grid = [(self.rows as u32).div_ceil(rows_per_cta), 1, 1];
-            let kname = if m <= 4 && (self.cols & 31) == 0 {
-                match self.canonical {
-                    Canonical::Q8 => "qsc_gemv_q8_m4",
-                    Canonical::Q4K => "qsc_gemv_q4k_m4",
-                    Canonical::Q5K => "qsc_gemv_q5k_m4",
-                    Canonical::Q6K => "qsc_gemv_q6k_m4",
-                    Canonical::Iq4Xs => "qsc_gemv_iq4xs_m4",
-                    Canonical::Nvfp4 => "qsc_gemv_nvfp4_m4",
-                    _ => "qsc_gemv_dp4a",
-                }
-            } else {
-                "qsc_gemv_dp4a"
-            };
-            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
-        } else {
-            if self.try_launch_hmma_prefill(kernels, stream, x_bf16_ptr, out_ptr, m, mode, la)? {
-                return Ok(());
-            }
-            if m >= 64 {
-                let k128 = match self.canonical {
-                    Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma_iq4xs_64x128"),
-                    Canonical::Nvfp4 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_nvfp4_64x128"),
-                    Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q4k_64x128"),
-                    Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma_q5k_64x128"),
-                    Canonical::Q8 if (self.cols & 63) == 0 => Some("qsc_gemm_imma_q8_64x128"),
-                    _ => None,
-                };
-                if let Some(kname) = k128 {
-                    let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(128), 1];
-                    return unsafe {
-                        kernels.launch(kname, &LaunchConfig::new(grid, [256, 1, 1], stream), &mut la)
-                    };
-                }
-            }
-            let grid = [(self.rows as u32).div_ceil(64), (m as u32).div_ceil(32), 1];
-            let kname = match self.canonical {
-                Canonical::Nvfp4 => "qsc_gemm_imma_nvfp4_64x32",
-                _ => "qsc_gemm_imma_64x32",
-            };
-            unsafe { kernels.launch(kname, &LaunchConfig::new(grid, [128, 1, 1], stream), &mut la) }
-        }
+            unpadded_n,
+            None,
+        )
     }
 }
 

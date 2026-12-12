@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use cuda::qsc_cuda::{slice_qsc_submatrix_host, QscLinear};
-use cuda::runtime::{cubin_kernel_names, cubins_for_arch, has_cuda_gpu, Context, Device, DeviceBuffer, Kernels, Sm, Stream};
+use cuda::runtime::{cubin_kernel_names, cubins_for_arch, has_cuda_gpu, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use half::{bf16, f16};
 use quant::{gemv_ref, gemv_ref_f32, Canonical};
 use std::collections::HashSet;
@@ -821,6 +821,156 @@ fn qsc_moe_all_23_formats_and_mixed_gate_up_parity() -> Result<()> {
                         (g_v - w_v).abs() < tol,
                         "MoE case=({cg:?},{cu:?},{cd:?}) tokens={tokens} pid={pid} h={h_i}: got {g_v}, want {w_v} (tol {tol})"
                     );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_splitk_reduce_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
+    for arch in ["sm_86", "sm_120a"] {
+        let (_a, tbl) = cuda::runtime::cubins_for_arch(arch)
+            .unwrap_or_else(|| panic!("missing cubins for {arch}"));
+        let (_, elf) = tbl
+            .iter()
+            .find(|&&(stem, _)| stem == "qsc_gemm_imma")
+            .unwrap_or_else(|| panic!("missing qsc_gemm_imma in {arch}"));
+        let syms = cuda::runtime::kernel_names_from_elf(elf)?;
+        assert!(
+            syms.iter().any(|s| s == "qsc_splitk_reduce_f32"),
+            "{arch} qsc_gemm_imma missing qsc_splitk_reduce_f32"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_splitk_deterministic_and_scratch_clamp() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping split-k determinism test: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+    let tmp = tempfile::tempdir()?;
+
+    for &(canon, k_sz) in &[
+        (Canonical::Iq4Xs, 1024usize),
+        (Canonical::Q4K, 1024),
+        (Canonical::Q5K, 1024),
+        (Canonical::Q8, 1024),
+        (Canonical::Bf16, 1024),
+    ] {
+        let rows = 128usize;
+        let m = 48usize;
+        let n_blks = rows * k_sz / (canon.block_elems() as usize);
+        let bytes = finite_quant_blocks(canon, n_blks, 919 + k_sz as u64);
+        let dims = [k_sz as u64, rows as u64];
+        let refs = [("w_det.weight", &dims[..], ggml_type_id(canon), bytes)];
+        let gp = tmp.path().join(format!("det_{canon:?}.gguf"));
+        let sp = tmp.path().join(format!("det_{canon:?}.qsc"));
+        make_gguf(&gp, &refs);
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w_det.weight").unwrap();
+        let ql = QscLinear::upload_full(&ctx, &sc, "w_det.weight", None, false)?;
+
+        let mut xb = Vec::with_capacity(m * k_sz * 2);
+        let mut xf = Vec::with_capacity(m);
+        for r in 0..m {
+            let mut row = Vec::with_capacity(k_sz);
+            for c_i in 0..k_sz {
+                let bf = bf16::from_f32((((r * 31 + c_i) as f32) * 0.05).sin() * 1.2);
+                xb.extend_from_slice(&bf.to_bits().to_le_bytes());
+                row.push(bf.to_f32());
+            }
+            xf.push(row);
+        }
+        let d_x = DeviceBuffer::alloc(&ctx, xb.len())?;
+        d_x.write(0, &xb)?;
+        let d_xq = DeviceBuffer::alloc(&ctx, m * k_sz)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, m * (k_sz / 16) * 8)?;
+        let mut qa = cuda::params::QscQuantXArgs {
+            x_bf16: d_x.ptr(),
+            x_q8: d_xq.ptr(),
+            x_ds: d_xds.ptr(),
+            rows: m as i32,
+            cols: k_sz as i32,
+        };
+        unsafe {
+            kernels.launch("qsc_quant_x_q8_1_16", &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream), &mut qa)?;
+        }
+        let d_out = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+        let d_sk = DeviceBuffer::alloc(&ctx, 8 * m * rows * 4)?;
+
+        // 10 repeated deterministic Split-K runs must match bit-for-bit
+        let mut ref_bytes: Option<Vec<u8>> = None;
+        for rep in 0..10 {
+            ql.launch_prequant_ex(
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                d_xq.ptr(),
+                d_xds.ptr(),
+                d_out.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                Some((d_sk.ptr(), d_sk.len())),
+            )?;
+            stream.synchronize()?;
+            let mut raw = vec![0u8; m * rows * 4];
+            d_out.read(0, &mut raw)?;
+            if let Some(ref first) = ref_bytes {
+                assert_eq!(&raw, first, "non-deterministic Split-K output on {canon:?} rep {rep}");
+            } else {
+                let got: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                for mr in 0..m {
+                    let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k_sz as u64, &xf[mr]);
+                    let row_max = want.iter().fold(1.0f32, |mx, &v| mx.max(v.abs()));
+                    let tol = row_max * 5e-3 + 0.1;
+                    for c_i in 0..rows {
+                        let diff = (got[mr * rows + c_i] - want[c_i]).abs();
+                        assert!(diff < tol, "det split_k {canon:?} row={mr} col={c_i}: diff={diff} tol={tol}");
+                    }
+                }
+                ref_bytes = Some(raw);
+            }
+        }
+
+        // Too-small scratch and None must both clamp split_k=1 cleanly without OOB writes or error
+        for scratch in [Some((d_sk.ptr(), 16usize)), None] {
+            ql.launch_prequant_ex(
+                &kernels,
+                &stream,
+                d_x.ptr(),
+                d_xq.ptr(),
+                d_xds.ptr(),
+                d_out.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                scratch,
+            )?;
+            stream.synchronize()?;
+            let mut raw = vec![0u8; m * rows * 4];
+            d_out.read(0, &mut raw)?;
+            let got: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            for mr in 0..m {
+                let want = gemv_ref(canon, sc.codes(e), sc.params(e), rows as u64, k_sz as u64, &xf[mr]);
+                let row_max = want.iter().fold(1.0f32, |mx, &v| mx.max(v.abs()));
+                let tol = row_max * 5e-3 + 0.1;
+                for c_i in 0..rows {
+                    let diff = (got[mr * rows + c_i] - want[c_i]).abs();
+                    assert!(diff < tol, "clamped split_k {canon:?} row={mr} col={c_i}: diff={diff} tol={tol}");
                 }
             }
         }

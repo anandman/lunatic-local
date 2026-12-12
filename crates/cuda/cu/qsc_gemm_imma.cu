@@ -1710,10 +1710,8 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
     int base_mode = a.mode & 0xFF;
     int split_k = max(1, (a.mode >> 8) & 0xFF);
     int sk = (int)blockIdx.z;
-    int b64_per = (n_b64 + split_k - 1) / split_k;
-    int b64_lo = sk * b64_per;
-    int b64_hi = min(n_b64, b64_lo + b64_per);
-    if (b64_lo >= b64_hi) return;
+    int b64_lo = (n_b64 * sk) / split_k;
+    int b64_hi = (n_b64 * (sk + 1)) / split_k;
 
     int64_t rc_stride = (int64_t)n_blocks * cpb;
     int64_t rp_stride = (int64_t)n_blocks * ppb;
@@ -1809,44 +1807,23 @@ LF_DEV void qsc_gemm_hmma_bf16_128x128_impl(const QscLinearArgs& a) {
         }
     } else if (base_mode == 1) {
         float* out_f = (float*)a.out;
-        if (split_k > 1) {
+        if (split_k > 1) out_f += (int64_t)(int)blockIdx.z * (int64_t)a.m * a.n;
 #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                int n0 = n_cta + wn * 32 + ni * 16 + g;
-                int n1 = n0 + 8;
-                bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g;
+            int n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
 #pragma unroll
-                for (int mi = 0; mi < 8; ++mi) {
-                    int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
-                    int m1 = m0 + 1;
-                    if (m0 < a.m) {
-                        if (ok0) atomicAdd(&out_f[(int64_t)m0 * a.n + n0], acc[ni][mi][0]);
-                        if (ok1) atomicAdd(&out_f[(int64_t)m0 * a.n + n1], acc[ni][mi][2]);
-                    }
-                    if (m1 < a.m) {
-                        if (ok0) atomicAdd(&out_f[(int64_t)m1 * a.n + n0], acc[ni][mi][1]);
-                        if (ok1) atomicAdd(&out_f[(int64_t)m1 * a.n + n1], acc[ni][mi][3]);
-                    }
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
+                int m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
+                    if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
                 }
-            }
-        } else {
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                int n0 = n_cta + wn * 32 + ni * 16 + g;
-                int n1 = n0 + 8;
-                bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
-#pragma unroll
-                for (int mi = 0; mi < 8; ++mi) {
-                    int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0;
-                    int m1 = m0 + 1;
-                    if (m0 < a.m) {
-                        if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
-                        if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
-                    }
-                    if (m1 < a.m) {
-                        if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
-                        if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
-                    }
+                if (m1 < a.m) {
+                    if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
+                    if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
                 }
             }
         }
@@ -2133,10 +2110,8 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
     int base_mode = a.mode & 0xFF;
     int split_k = max(1, (a.mode >> 8) & 0xFF);
     int sk = (int)blockIdx.z;
-    int b128_per = (n_b128 + split_k - 1) / split_k;
-    int b128_lo = sk * b128_per;
-    int b128_hi = min(n_b128, b128_lo + b128_per);
-    if (b128_lo >= b128_hi) return;
+    int b128_lo = (n_b128 * sk) / split_k;
+    int b128_hi = (n_b128 * (sk + 1)) / split_k;
 
     // `128 x 144` bytes (`72` bf16 = 36 banks -> `36 mod 32 = 4` -> conflict-free `ldmatrix.x4`!), `41 KiB` total!
     __shared__ __align__(128) int8_t s_w[128][144];
@@ -2296,40 +2271,21 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
         }
     } else if (base_mode == 1) {
         float* out_f = (float*)a.out;
-        if (split_k > 1) {
+        if (split_k > 1) out_f += (int64_t)(int)blockIdx.z * (int64_t)a.m * a.n;
 #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
-                bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
 #pragma unroll
-                for (int mi = 0; mi < 8; ++mi) {
-                    int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
-                    if (m0 < a.m) {
-                        if (ok0) atomicAdd(&out_f[(int64_t)m0 * a.n + n0], acc[ni][mi][0]);
-                        if (ok1) atomicAdd(&out_f[(int64_t)m0 * a.n + n1], acc[ni][mi][2]);
-                    }
-                    if (m1 < a.m) {
-                        if (ok0) atomicAdd(&out_f[(int64_t)m1 * a.n + n0], acc[ni][mi][1]);
-                        if (ok1) atomicAdd(&out_f[(int64_t)m1 * a.n + n1], acc[ni][mi][3]);
-                    }
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
+                    if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
                 }
-            }
-        } else {
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
-                bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
-#pragma unroll
-                for (int mi = 0; mi < 8; ++mi) {
-                    int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
-                    if (m0 < a.m) {
-                        if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
-                        if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
-                    }
-                    if (m1 < a.m) {
-                        if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
-                        if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
-                    }
+                if (m1 < a.m) {
+                    if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
+                    if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
                 }
             }
         }
@@ -2399,10 +2355,8 @@ LF_DEV void qsc_gemm_imma32_m8_impl(const QscLinearArgs& a) {
     int base_mode = a.mode & 0xFF;
     int split_k = max(1, (a.mode >> 8) & 0xFF);
     int sk = (int)blockIdx.y;
-    int b64_per = (n_b64 + split_k - 1) / split_k;
-    int b64_lo = sk * b64_per;
-    int b64_hi = min(n_b64, b64_lo + b64_per);
-    if (b64_lo >= b64_hi) return;
+    int b64_lo = (n_b64 * sk) / split_k;
+    int b64_hi = (n_b64 * (sk + 1)) / split_k;
 
     __shared__ __align__(128) int8_t s_w[64][80];
     __shared__ __align__(128) int8_t s_x[8][80];
@@ -2509,14 +2463,14 @@ LF_DEV void qsc_gemm_imma32_m8_impl(const QscLinearArgs& a) {
     int n0 = n_cta + wid * 16 + g, n1 = n0 + 8;
     int m0 = 2 * t0, m1 = m0 + 1;
     if (base_mode == 1 && split_k > 1) {
-        float* out_f = (float*)a.out;
+        float* plane = ((float*)a.out) + (int64_t)sk * (int64_t)a.m * a.n;
         if (m0 < a.m) {
-            if (n0 < a.n) atomicAdd(&out_f[(int64_t)m0 * a.n + n0], acc[0]);
-            if (n1 < a.n) atomicAdd(&out_f[(int64_t)m0 * a.n + n1], acc[2]);
+            if (n0 < a.n) plane[(int64_t)m0 * a.n + n0] = acc[0];
+            if (n1 < a.n) plane[(int64_t)m0 * a.n + n1] = acc[2];
         }
         if (m1 < a.m) {
-            if (n0 < a.n) atomicAdd(&out_f[(int64_t)m1 * a.n + n0], acc[1]);
-            if (n1 < a.n) atomicAdd(&out_f[(int64_t)m1 * a.n + n1], acc[3]);
+            if (n0 < a.n) plane[(int64_t)m1 * a.n + n0] = acc[1];
+            if (n1 < a.n) plane[(int64_t)m1 * a.n + n1] = acc[3];
         }
     } else {
         if (m0 < a.m) {
@@ -2534,6 +2488,20 @@ extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemm_imma32_iq4xs_m8(co
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemm_imma32_q4k_m8(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_m8_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemm_imma32_q5k_m8(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_m8_impl<QSC_FMT_Q5K>(a); }
 extern "C" __global__ __launch_bounds__(128, 6) void qsc_gemm_imma32_q8_m8(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_m8_impl<QSC_FMT_Q8>(a); }
+
+// Deterministic fixed-order Split-K plane reduction (`partials[split_k, total_elems]` -> `out[total_elems]`).
+// `grid = [ceil(total_elems / 256), 1, 1], block = [256, 1, 1]`.
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_splitk_reduce_f32(const __grid_constant__ QscSplitKReduceArgs a) {
+    int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= a.total_elems || a.split_k <= 0) return;
+    int64_t stride = (int64_t)a.total_elems;
+    float acc = 0.f;
+    for (int sk = 0; sk < a.split_k; ++sk) {
+        acc += __ldg(a.partials + (int64_t)sk * stride + idx);
+    }
+    int col = (a.n > 0) ? (idx % a.n) : 0;
+    qsc_write_out_elem(a.out, (int64_t)idx, col, acc, a.mode, a.softcap, a.unpadded_n);
+}
 
 // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` Grouped MoE `w13` (`BN=64 [32 gate + 32 up], BM=32 pairs, BK=64`, `128` threads):
 // Zero BF16/FP16 dequant, `17 KiB` smem -> `5-6 CTAs/SM`, `4x` higher Tensor Core peak vs BF16-F32!
