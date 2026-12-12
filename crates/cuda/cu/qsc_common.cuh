@@ -191,6 +191,212 @@ LF_DEV uint32_t qsc_sub32_4(uint32_t u) {
     return (u & 0x1F1F1F1Fu) | neg | (neg << 1) | (neg << 2);
 }
 
+// Branchless 4-byte SWAR conditional negation: negates byte j of `g` (`0..127`) iff bit j of `s4` is 1.
+// Uses `__vsub4` (byte-wise subtract with zero cross-byte borrow), so `0` bytes stay `0` cleanly!
+LF_DEV uint32_t qsc_apply_signs4(uint32_t g, uint32_t s4) {
+    uint32_t ones = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    uint32_t mask = ones * 0xFFu;
+    uint32_t neg = __vsub4(0u, g);
+    return (neg & mask) | (g & ~mask);
+}
+
+// Fast 2-op conditional negation when EVERY byte in `g` is guaranteed nonzero (e.g. `IQ3_S`, odd grid `1..15`).
+LF_DEV uint32_t qsc_apply_signs4_nz(uint32_t g, uint32_t s4) {
+    uint32_t ones = ((s4 & 0xFu) * 0x00204081u) & 0x01010101u;
+    uint32_t mask = ones * 0xFFu;
+    return (g ^ mask) + ones;
+}
+
+// Fast zero-branch 32-element inline decoders (`w8[0..7]` = 8 packed `4 x int8` words, ready for `__dp4a` & `IMMA.16832`):
+LF_DEV void qsc_iq3s_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 46;
+    const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib32;
+    float d = qsc_f16_ua(pp);
+    int sc4 = (pp[42 + (ib32 >> 1)] >> (4 * (ib32 & 1))) & 0xF;
+    dl = d * (float)(1 + 2 * sc4) * tsc;
+    uint32_t qhb = __ldg(pp + 2 + ib32);
+    uint2 idx8 = __ldg((const uint2*)bc);
+    uint32_t sn32 = (uint32_t)qsc_u16_ua(pp + 10 + 4 * ib32)
+                  | ((uint32_t)qsc_u16_ua(pp + 12 + 4 * ib32) << 16);
+    uint32_t x0 = idx8.x, x1 = idx8.y;
+    w8[0] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x0 & 0xFFu)         | ((qhb << 8) & 0x100u)]), sn32);
+    w8[1] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x0 >> 8) & 0xFFu)  | ((qhb << 7) & 0x100u)]), sn32 >> 4);
+    w8[2] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x0 >> 16) & 0xFFu) | ((qhb << 6) & 0x100u)]), sn32 >> 8);
+    w8[3] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x0 >> 24)           | ((qhb << 5) & 0x100u)]), sn32 >> 12);
+    w8[4] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x1 & 0xFFu)         | ((qhb << 4) & 0x100u)]), sn32 >> 16);
+    w8[5] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x1 >> 8) & 0xFFu)  | ((qhb << 3) & 0x100u)]), sn32 >> 20);
+    w8[6] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((x1 >> 16) & 0xFFu) | ((qhb << 2) & 0x100u)]), sn32 >> 24);
+    w8[7] = qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(x1 >> 24)           | ((qhb << 1) & 0x100u)]), sn32 >> 28);
+}
+
+LF_DEV void qsc_iq3xxs_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    float d = qsc_f16_ua(rp + (int64_t)blk * 2);
+    const uint8_t* bc = rc + (int64_t)blk * 96;
+    uint32_t aux = __ldg((const uint32_t*)(bc + 64 + 4 * ib32));
+    dl = d * (0.5f + (float)(aux >> 28)) * 0.5f * tsc;
+    uint2 idx8 = __ldg((const uint2*)(bc + 8 * ib32));
+    uint32_t x0 = idx8.x, x1 = idx8.y;
+    uint8_t s0 = __ldg(&QSC_KSIGNS_IQ2XS[aux & 127u]);
+    uint8_t s1 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 7) & 127u]);
+    uint8_t s2 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 14) & 127u]);
+    uint8_t s3 = __ldg(&QSC_KSIGNS_IQ2XS[(aux >> 21) & 127u]);
+    w8[0] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x0 & 0xFFu]),         s0);
+    w8[1] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x0 >> 8) & 0xFFu]),  s0 >> 4);
+    w8[2] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x0 >> 16) & 0xFFu]), s1);
+    w8[3] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x0 >> 24]),           s1 >> 4);
+    w8[4] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x1 & 0xFFu]),         s2);
+    w8[5] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x1 >> 8) & 0xFFu]),  s2 >> 4);
+    w8[6] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[(x1 >> 16) & 0xFFu]), s3);
+    w8[7] = qsc_apply_signs4(__ldg(&QSC_IQ3XXS_GRID[x1 >> 24]),           s3 >> 4);
+}
+
+LF_DEV void qsc_iq2xxs_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    float d = qsc_f16_ua(rp + (int64_t)blk * 2);
+    uint2 q = __ldg((const uint2*)(rc + (int64_t)blk * 64 + 8 * ib32));
+    dl = d * (0.5f + (float)(q.y >> 28)) * 0.25f * tsc;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint64_t grid = __ldg(&QSC_IQ2XXS_GRID[(q.x >> (8 * l)) & 0xFFu]);
+        uint8_t s8 = __ldg(&QSC_KSIGNS_IQ2XS[(q.y >> (7 * l)) & 127u]);
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
+}
+
+LF_DEV void qsc_iq2s_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 18;
+    const uint8_t* bc = rc + (int64_t)blk * 64;
+    float dt = qsc_f16_ua(pp) * 0.25f * tsc;
+    uint8_t scb = __ldg(pp + 10 + ib32);
+    dl0 = dt * (0.5f + (float)(scb & 0xFu));
+    dl1 = dt * (0.5f + (float)(scb >> 4));
+    uint32_t qhb = __ldg(pp + 2 + ib32);
+    uint32_t qs4 = __ldg((const uint32_t*)(bc + 4 * ib32));
+    uint32_t sn4 = __ldg((const uint32_t*)(bc + 32 + 4 * ib32));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t qidx = ((qs4 >> (8 * l)) & 0xFFu) | ((qhb << (8 - 2 * l)) & 0x300u);
+        uint64_t grid = __ldg(&QSC_IQ2S_GRID[qidx]);
+        uint32_t s8 = (sn4 >> (8 * l)) & 0xFFu;
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
+}
+
+LF_DEV void qsc_iq2xs_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib32 = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 10;
+    const uint8_t* bc = rc + (int64_t)blk * 64;
+    float dt = qsc_f16_ua(pp) * 0.25f * tsc;
+    uint8_t scb = __ldg(pp + 2 + ib32);
+    dl0 = dt * (0.5f + (float)(scb & 0xFu));
+    dl1 = dt * (0.5f + (float)(scb >> 4));
+    uint2 qv4 = __ldg((const uint2*)(bc + 8 * ib32));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t qv = (((l < 2) ? qv4.x : qv4.y) >> (16 * (l & 1))) & 0xFFFFu;
+        uint64_t grid = __ldg(&QSC_IQ2XS_GRID[qv & 511u]);
+        uint8_t s8 = __ldg(&QSC_KSIGNS_IQ2XS[qv >> 9]);
+        w8[2 * l + 0] = qsc_apply_signs4((uint32_t)grid,         s8);
+        w8[2 * l + 1] = qsc_apply_signs4((uint32_t)(grid >> 32), s8 >> 4);
+    }
+}
+
+LF_DEV void qsc_iq4nl_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    dl = qsc_f16_ua(rp + (int64_t)b32 * 2) * tsc;
+    uint4 raw = __ldg((const uint4*)(rc + (int64_t)b32 * 16));
+    w8[0] = qsc_iq4nl_4(raw.x & 0x0F0F0F0Fu);
+    w8[1] = qsc_iq4nl_4(raw.y & 0x0F0F0F0Fu);
+    w8[2] = qsc_iq4nl_4(raw.z & 0x0F0F0F0Fu);
+    w8[3] = qsc_iq4nl_4(raw.w & 0x0F0F0F0Fu);
+    w8[4] = qsc_iq4nl_4((raw.x >> 4) & 0x0F0F0F0Fu);
+    w8[5] = qsc_iq4nl_4((raw.y >> 4) & 0x0F0F0F0Fu);
+    w8[6] = qsc_iq4nl_4((raw.z >> 4) & 0x0F0F0F0Fu);
+    w8[7] = qsc_iq4nl_4((raw.w >> 4) & 0x0F0F0F0Fu);
+}
+
+// Branchless 2-op SWAR unpack for `IQ1_S`/`IQ1_M`: `8 * tr + delta` (`tr in {-1,0,+1}`, `delta in {-1,+1}`).
+LF_DEV uint32_t qsc_iq1_scale4(uint32_t g4, uint32_t dlt4) {
+    return __vadd4((g4 << 3) & 0xF8F8F8F8u, dlt4);
+}
+
+LF_DEV void qsc_iq1s_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl
+) {
+    int blk = b32 >> 3;
+    int ib = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 18;
+    const uint8_t* bc = rc + (int64_t)blk * 32;
+    float d = qsc_f16_ua(pp);
+    uint16_t qh = qsc_u16_ua(pp + 2 + 2 * ib);
+    dl = d * (float)(2 * ((qh >> 12) & 7) + 1) * 0.125f * tsc;
+    uint32_t dlt4 = (qh & 0x8000u) ? 0xFFFFFFFFu : 0x01010101u;
+    uint32_t qs4 = __ldg((const uint32_t*)(bc + 4 * ib));
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t idx = ((qs4 >> (8 * l)) & 0xFFu) | (((uint32_t)(qh >> (3 * l)) & 7u) << 8);
+        uint64_t g64 = __ldg(&QSC_IQ1S_GRID[idx]);
+        w8[2 * l + 0] = qsc_iq1_scale4((uint32_t)g64, dlt4);
+        w8[2 * l + 1] = qsc_iq1_scale4((uint32_t)(g64 >> 32), dlt4);
+    }
+}
+
+LF_DEV void qsc_iq1m_sub32(
+    const uint8_t* rc, const uint8_t* rp, int b32, float tsc, uint32_t (&w8)[8], float& dl0, float& dl1
+) {
+    int blk = b32 >> 3;
+    int ib = b32 & 7;
+    const uint8_t* pp = rp + (int64_t)blk * 24;
+    const uint8_t* bc = rc + (int64_t)blk * 32;
+    uint16_t sc0 = qsc_u16_ua(pp + 16);
+    uint16_t sc1 = qsc_u16_ua(pp + 18);
+    uint16_t sc2 = qsc_u16_ua(pp + 20);
+    uint16_t sc3 = qsc_u16_ua(pp + 22);
+    uint16_t d_bits = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
+    float dt = __half2float(__ushort_as_half(d_bits)) * 0.125f * tsc;
+    uint16_t sw = (ib >> 1) == 0 ? sc0 : ((ib >> 1) == 1 ? sc1 : ((ib >> 1) == 2 ? sc2 : sc3));
+    int sh0 = 6 * (ib & 1);
+    dl0 = dt * (float)(2 * ((sw >> sh0) & 7) + 1);
+    dl1 = dt * (float)(2 * ((sw >> (sh0 + 3)) & 7) + 1);
+    uint32_t qs4 = __ldg((const uint32_t*)(bc + 4 * ib));
+    uint16_t qh16 = qsc_u16_ua(pp + 2 * ib);
+#pragma unroll
+    for (int hi16 = 0; hi16 < 2; ++hi16) {
+        uint32_t qhb = (qh16 >> (8 * hi16)) & 0xFFu;
+        uint32_t idx0 = ((qs4 >> (16 * hi16)) & 0xFFu)      | ((qhb << 8) & 0x700u);
+        uint32_t idx1 = ((qs4 >> (16 * hi16 + 8)) & 0xFFu)  | ((qhb << 4) & 0x700u);
+        uint32_t dlt0 = (qhb & 0x08u) ? 0xFFFFFFFFu : 0x01010101u;
+        uint32_t dlt1 = (qhb & 0x80u) ? 0xFFFFFFFFu : 0x01010101u;
+        uint64_t g0 = __ldg(&QSC_IQ1S_GRID[idx0]);
+        uint64_t g1 = __ldg(&QSC_IQ1S_GRID[idx1]);
+        w8[4 * hi16 + 0] = qsc_iq1_scale4((uint32_t)g0, dlt0);
+        w8[4 * hi16 + 1] = qsc_iq1_scale4((uint32_t)(g0 >> 32), dlt0);
+        w8[4 * hi16 + 2] = qsc_iq1_scale4((uint32_t)g1, dlt1);
+        w8[4 * hi16 + 3] = qsc_iq1_scale4((uint32_t)(g1 >> 32), dlt1);
+    }
+}
+
 // Universal lossless 16-element sub-block decoder for all 15 quantized `.qsc` formats:
 // Produces `w[i] = d_16 * q_s8[i] - m_16` (`i = 0..15`), packed into `uint32_t q4[4]` (`4 x s8` per word)
 // for direct consumption by both `__dp4a` (`M <= 8`) and `IMMA.16816` (`284 TOPS`, `M > 8`)!

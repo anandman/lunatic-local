@@ -695,6 +695,9 @@ impl QscLinear {
                 Canonical::Q4K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q4k_128x128", 128u32, 128u32)),
                 Canonical::Q5K if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_q5k_128x128", 128u32, 128u32)),
                 Canonical::Q8 if (self.cols & 127) == 0 => Some(("qsc_gemm_imma32_q8_128x128", 128u32, 128u32)),
+                Canonical::Iq3S if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3s_128x128", 128u32, 128u32)),
+                Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some(("qsc_gemm_imma32_iq3xxs_128x128", 128u32, 128u32)),
+                Canonical::Iq4Nl if (self.cols & 127) == 0 => Some(("qsc_gemm_imma32_iq4nl_128x128", 128u32, 128u32)),
                 _ => None,
             };
             if let Some((kname, bn, bm)) = kimma32 {
@@ -1513,6 +1516,7 @@ impl QscMoeExperts {
         };
 
         let sep_w3 = self.w3_codes.is_some();
+        let use_iq_fast = std::env::var("LUNATIC_IQ_MOE_FAST").ok().as_deref() != Some("0");
         let m1_k13 = if sep_w3 {
             None
         } else {
@@ -1521,51 +1525,153 @@ impl QscMoeExperts {
                 Canonical::Iq4Xs => Some("qsc_moe_w13_iq4xs_m1"),
                 Canonical::Q4K => Some("qsc_moe_w13_q4k_m1"),
                 Canonical::Q5K => Some("qsc_moe_w13_q5k_m1"),
+                Canonical::Iq3S if use_iq_fast => Some("qsc_moe_w13_iq3s_m1"),
+                Canonical::Iq3Xxs if use_iq_fast => Some("qsc_moe_w13_iq3xxs_m1"),
+                Canonical::Iq2Xxs if use_iq_fast => Some("qsc_moe_w13_iq2xxs_m1"),
+                Canonical::Iq2S if use_iq_fast => Some("qsc_moe_w13_iq2s_m1"),
+                Canonical::Iq2Xs if use_iq_fast => Some("qsc_moe_w13_iq2xs_m1"),
+                Canonical::Iq4Nl if use_iq_fast => Some("qsc_moe_w13_iq4nl_m1"),
+                Canonical::Iq1S if use_iq_fast => Some("qsc_moe_w13_iq1s_m1"),
+                Canonical::Iq1M if use_iq_fast => Some("qsc_moe_w13_iq1m_m1"),
                 _ => None,
             }
         };
+        let is_m1_w2_8l = use_iq_fast
+            && (act_kind & 0x100) != 0
+            && (self.inter & 255) == 0
+            && matches!(
+                self.w2_canonical,
+                Canonical::Iq3S
+                    | Canonical::Iq3Xxs
+                    | Canonical::Iq2Xxs
+                    | Canonical::Iq2S
+                    | Canonical::Iq2Xs
+                    | Canonical::Iq4Nl
+                    | Canonical::Iq1S
+                    | Canonical::Iq1M
+            );
         let m1_k2 = match self.w2_canonical {
             Canonical::Nvfp4 => Some("qsc_moe_w2_nvfp4_m1"),
             Canonical::Iq4Xs => Some("qsc_moe_w2_iq4xs_m1"),
             Canonical::Q4K => Some("qsc_moe_w2_q4k_m1"),
             Canonical::Q5K => Some("qsc_moe_w2_q5k_m1"),
+            Canonical::Iq3S if is_m1_w2_8l => Some("qsc_moe_w2_iq3s_m1_8l"),
+            Canonical::Iq3Xxs if is_m1_w2_8l => Some("qsc_moe_w2_iq3xxs_m1_8l"),
+            Canonical::Iq2Xxs if is_m1_w2_8l => Some("qsc_moe_w2_iq2xxs_m1_8l"),
+            Canonical::Iq2S if is_m1_w2_8l => Some("qsc_moe_w2_iq2s_m1_8l"),
+            Canonical::Iq2Xs if is_m1_w2_8l => Some("qsc_moe_w2_iq2xs_m1_8l"),
+            Canonical::Iq4Nl if is_m1_w2_8l => Some("qsc_moe_w2_iq4nl_m1_8l"),
+            Canonical::Iq1S if is_m1_w2_8l => Some("qsc_moe_w2_iq1s_m1_8l"),
+            Canonical::Iq1M if is_m1_w2_8l => Some("qsc_moe_w2_iq1m_m1_8l"),
             _ => None,
         };
         if tokens == 1
-            && m1_k13.is_some()
-            && m1_k2.is_some()
+            && (m1_k13.is_some() || m1_k2.is_some())
             && (self.inter & 31) == 0
             && (self.hidden & 31) == 0
         {
-            let use_4l = (self.w2_canonical == Canonical::Q4K
-                || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
-                && self.inter > 0
-                && (self.inter & 255) == 0
-                && (act_kind & 0x100) != 0
-                && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
-            let nb32_w2 = self.inter / 32;
-            let w2_rows_per_cta: u32 = if use_4l { 64 } else if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
-            let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
-            let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
-            let k2_name = if use_4l && self.w2_canonical == Canonical::Q4K {
-                "qsc_moe_w2_q4k_m1_4l"
-            } else if use_4l && self.w2_canonical == Canonical::Q5K {
-                "qsc_moe_w2_q5k_m1_4l"
+            if let Some(k13_m1) = m1_k13 {
+                let g13 = [top_k as u32, (self.inter as u32) / 16, 1];
+                unsafe {
+                    kernels.launch(k13_m1, &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
+                }
             } else {
-                m1_k2.unwrap()
-            };
-            unsafe {
-                kernels.launch(m1_k13.unwrap(), &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
-                kernels.launch(k2_name, &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+                let g13 = [total_pairs as u32, (self.inter as u32).div_ceil(32), 1];
+                unsafe {
+                    kernels.launch("qsc_moe_w13_act_dp4a", &LaunchConfig::new(g13, [256, 1, 1], stream), &mut ma)?;
+                }
+            }
+            if let Some(k2_m1) = m1_k2 {
+                let use_4l = (self.w2_canonical == Canonical::Q4K
+                    || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
+                    && self.inter > 0
+                    && (self.inter & 255) == 0
+                    && (act_kind & 0x100) != 0
+                    && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
+                let nb32_w2 = self.inter / 32;
+                let w2_rows_per_cta: u32 = if use_4l {
+                    64
+                } else if is_m1_w2_8l {
+                    32
+                } else if nb32_w2 <= 8 {
+                    32
+                } else if nb32_w2 <= 16 {
+                    16
+                } else {
+                    8
+                };
+                let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
+                let k2_name = if use_4l && self.w2_canonical == Canonical::Q4K {
+                    "qsc_moe_w2_q4k_m1_4l"
+                } else if use_4l && self.w2_canonical == Canonical::Q5K {
+                    "qsc_moe_w2_q5k_m1_4l"
+                } else {
+                    k2_m1
+                };
+                unsafe {
+                    kernels.launch(k2_name, &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+                }
+            } else {
+                let nb32_w2 = self.inter / 32;
+                let w2_rows_per_cta: u32 = if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+                let g2 = [total_pairs as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
+                unsafe {
+                    kernels.launch("qsc_moe_w2_dp4a", &LaunchConfig::new(g2, [256, 1, 1], stream), &mut ma)?;
+                }
             }
         } else if total_pairs <= 128 {
             let use_o1 = (act_kind & 0x200) != 0 && std::env::var("LUNATIC_MOE_O1").ok().as_deref() != Some("0") && !sep_w3;
             let use_ilp = use_o1 && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
             let use_lpt = use_ilp && std::env::var("LUNATIC_MOE_LPT").ok().as_deref() != Some("0");
-            let use_w13_16 = use_ilp && self.w13_canonical == Canonical::Iq4Xs && (self.inter & 15) == 0 && (self.hidden & 255) == 0;
+            let use_w13_16_iq4xs = use_ilp && self.w13_canonical == Canonical::Iq4Xs && (self.inter & 15) == 0 && (self.hidden & 255) == 0;
+            let use_w13_16_spec = use_iq_fast
+                && use_lpt
+                && (self.inter & 15) == 0
+                && (self.hidden & 255) == 0
+                && matches!(
+                    self.w13_canonical,
+                    Canonical::Iq3S
+                        | Canonical::Iq3Xxs
+                        | Canonical::Iq2Xxs
+                        | Canonical::Iq2S
+                        | Canonical::Iq2Xs
+                        | Canonical::Q4K
+                        | Canonical::Q5K
+                        | Canonical::Iq4Nl
+                        | Canonical::Iq1S
+                        | Canonical::Iq1M
+                );
+            let use_w13_16 = use_w13_16_iq4xs || use_w13_16_spec;
             let use_w2_4l = (act_kind & 0x200) != 0 && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0") && self.w2_canonical == Canonical::Q4K && self.inter > 0 && (self.inter & 255) == 0;
+            let use_w2_8l_lpt = use_iq_fast
+                && use_lpt
+                && self.inter > 0
+                && (self.inter & 255) == 0
+                && matches!(
+                    self.w2_canonical,
+                    Canonical::Iq3S
+                        | Canonical::Iq3Xxs
+                        | Canonical::Iq2Xxs
+                        | Canonical::Iq2S
+                        | Canonical::Iq2Xs
+                        | Canonical::Iq4Nl
+                        | Canonical::Iq4Xs
+                        | Canonical::Q5K
+                        | Canonical::Iq1S
+                        | Canonical::Iq1M
+                );
             let nb32_w2 = self.inter / 32;
-            let w2_rows_per_cta: u32 = if use_w2_4l { 64 } else if nb32_w2 <= 8 { 32 } else if nb32_w2 <= 16 { 16 } else { 8 };
+            let w2_rows_per_cta: u32 = if use_w2_4l {
+                64
+            } else if use_w2_8l_lpt {
+                32
+            } else if nb32_w2 <= 8 {
+                32
+            } else if nb32_w2 <= 16 {
+                16
+            } else {
+                8
+            };
             let g13 = if use_w13_16 && use_lpt {
                 [(self.inter as u32) / 16, total_pairs as u32, 1]
             } else if use_w13_16 {
@@ -1573,7 +1679,7 @@ impl QscMoeExperts {
             } else {
                 [total_pairs as u32, (self.inter as u32).div_ceil(32), 1]
             };
-            let g2 = if use_w2_4l && use_lpt {
+            let g2 = if (use_w2_4l && use_lpt) || use_w2_8l_lpt {
                 [(self.hidden as u32).div_ceil(w2_rows_per_cta), total_pairs as u32, 1]
             } else {
                 [total_pairs as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1]
@@ -1582,10 +1688,20 @@ impl QscMoeExperts {
                 "qsc_moe_w13_act_dp4a"
             } else {
                 match self.w13_canonical {
-                    Canonical::Iq4Xs if use_w13_16 && use_lpt => "qsc_moe_w13_iq4xs_o1_16_lpt",
-                    Canonical::Iq4Xs if use_w13_16 => "qsc_moe_w13_iq4xs_o1_16",
+                    Canonical::Iq4Xs if use_w13_16_iq4xs && use_lpt => "qsc_moe_w13_iq4xs_o1_16_lpt",
+                    Canonical::Iq4Xs if use_w13_16_iq4xs => "qsc_moe_w13_iq4xs_o1_16",
                     Canonical::Iq4Xs if use_o1 => "qsc_moe_w13_iq4xs_o1",
                     Canonical::Iq4Xs => "qsc_moe_w13_iq4xs_dp4a",
+                    Canonical::Iq3S if use_w13_16_spec => "qsc_moe_w13_iq3s_o1_16_lpt",
+                    Canonical::Iq3Xxs if use_w13_16_spec => "qsc_moe_w13_iq3xxs_o1_16_lpt",
+                    Canonical::Iq2Xxs if use_w13_16_spec => "qsc_moe_w13_iq2xxs_o1_16_lpt",
+                    Canonical::Iq2S if use_w13_16_spec => "qsc_moe_w13_iq2s_o1_16_lpt",
+                    Canonical::Iq2Xs if use_w13_16_spec => "qsc_moe_w13_iq2xs_o1_16_lpt",
+                    Canonical::Q4K if use_w13_16_spec => "qsc_moe_w13_q4k_o1_16_lpt",
+                    Canonical::Q5K if use_w13_16_spec => "qsc_moe_w13_q5k_o1_16_lpt",
+                    Canonical::Iq4Nl if use_w13_16_spec => "qsc_moe_w13_iq4nl_o1_16_lpt",
+                    Canonical::Iq1S if use_w13_16_spec => "qsc_moe_w13_iq1s_o1_16_lpt",
+                    Canonical::Iq1M if use_w13_16_spec => "qsc_moe_w13_iq1m_o1_16_lpt",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_dp4a",
                     Canonical::Q5K => "qsc_moe_w13_q5k_dp4a",
                     _ => "qsc_moe_w13_act_dp4a",
@@ -1596,6 +1712,16 @@ impl QscMoeExperts {
                 Canonical::Q4K if use_w2_4l => "qsc_moe_w2_q4k_o1_4l",
                 Canonical::Q4K if use_o1 => "qsc_moe_w2_q4k_o1",
                 Canonical::Q4K => "qsc_moe_w2_q4k_dp4a",
+                Canonical::Iq3S if use_w2_8l_lpt => "qsc_moe_w2_iq3s_o1_8l_lpt",
+                Canonical::Iq3Xxs if use_w2_8l_lpt => "qsc_moe_w2_iq3xxs_o1_8l_lpt",
+                Canonical::Iq2Xxs if use_w2_8l_lpt => "qsc_moe_w2_iq2xxs_o1_8l_lpt",
+                Canonical::Iq2S if use_w2_8l_lpt => "qsc_moe_w2_iq2s_o1_8l_lpt",
+                Canonical::Iq2Xs if use_w2_8l_lpt => "qsc_moe_w2_iq2xs_o1_8l_lpt",
+                Canonical::Iq4Nl if use_w2_8l_lpt => "qsc_moe_w2_iq4nl_o1_8l_lpt",
+                Canonical::Iq4Xs if use_w2_8l_lpt => "qsc_moe_w2_iq4xs_o1_8l_lpt",
+                Canonical::Q5K if use_w2_8l_lpt => "qsc_moe_w2_q5k_o1_8l_lpt",
+                Canonical::Iq1S if use_w2_8l_lpt => "qsc_moe_w2_iq1s_o1_8l_lpt",
+                Canonical::Iq1M if use_w2_8l_lpt => "qsc_moe_w2_iq1m_o1_8l_lpt",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_dp4a",
                 Canonical::Q5K => "qsc_moe_w2_q5k_dp4a",
                 _ => "qsc_moe_w2_dp4a",
@@ -1616,6 +1742,14 @@ impl QscMoeExperts {
                     Canonical::Iq4Xs if (self.hidden & 255) == 0 => "qsc_moe_w13_iq4xs_imma32",
                     Canonical::Q4K if (self.hidden & 255) == 0 => "qsc_moe_w13_q4k_imma32",
                     Canonical::Q5K if (self.hidden & 255) == 0 => "qsc_moe_w13_q5k_imma32",
+                    Canonical::Iq3S if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq3s_imma32",
+                    Canonical::Iq3Xxs if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq3xxs_imma32",
+                    Canonical::Iq2Xxs if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq2xxs_imma32",
+                    Canonical::Iq2S if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq2s_imma32",
+                    Canonical::Iq2Xs if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq2xs_imma32",
+                    Canonical::Iq4Nl if use_iq_fast && (self.hidden & 63) == 0 => "qsc_moe_w13_iq4nl_imma32",
+                    Canonical::Iq1S if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq1s_imma32",
+                    Canonical::Iq1M if use_iq_fast && (self.hidden & 255) == 0 => "qsc_moe_w13_iq1m_imma32",
                     Canonical::Nvfp4 if use_hmma && (self.hidden & 63) == 0 => "qsc_moe_w13_nvfp4_hmma",
                     Canonical::Nvfp4 => "qsc_moe_w13_nvfp4_imma",
                     _ => "qsc_moe_w13_act_imma",
@@ -1625,6 +1759,14 @@ impl QscMoeExperts {
                 Canonical::Iq4Xs if (self.inter & 255) == 0 => "qsc_moe_w2_iq4xs_imma32",
                 Canonical::Q4K if (self.inter & 255) == 0 => "qsc_moe_w2_q4k_imma32",
                 Canonical::Q5K if (self.inter & 255) == 0 => "qsc_moe_w2_q5k_imma32",
+                Canonical::Iq3S if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq3s_imma32",
+                Canonical::Iq3Xxs if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq3xxs_imma32",
+                Canonical::Iq2Xxs if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq2xxs_imma32",
+                Canonical::Iq2S if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq2s_imma32",
+                Canonical::Iq2Xs if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq2xs_imma32",
+                Canonical::Iq4Nl if use_iq_fast && (self.inter & 63) == 0 => "qsc_moe_w2_iq4nl_imma32",
+                Canonical::Iq1S if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq1s_imma32",
+                Canonical::Iq1M if use_iq_fast && (self.inter & 255) == 0 => "qsc_moe_w2_iq1m_imma32",
                 Canonical::Nvfp4 if use_hmma && (self.inter & 63) == 0 => "qsc_moe_w2_nvfp4_hmma",
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",

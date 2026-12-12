@@ -194,8 +194,11 @@ fn generate_qsc_tables_header(manifest: &Path, out: &Path) {
                 "u64" => "uint64_t",
                 other => panic!("unexpected ggml_tables type {other}"),
             };
+            // Put IQ lookup grids in device `.rodata` (`__device__ const`, accessed via L1/TEX `__ldg`)
+            // rather than `__constant__` memory: random per-lane indices serialize 32-way on the constant cache
+            // broadcast port, whereas L1/TEX serves 32 divergent 4B lookups in parallel!
             hdr.push_str(&format!(
-                "__device__ __constant__ {cty} QSC_{}[{}] = {{\n",
+                "__device__ const {cty} QSC_{}[{}] = {{\n",
                 name.trim(),
                 rlen.trim()
             ));
