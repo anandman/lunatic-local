@@ -1076,3 +1076,20 @@ fn qwen4_qsa_sparse_prefill_tc_and_idx_score_tc_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn qwen4_32gib_chunk_and_qsa_splitk_policies() {
+    use cuda::qwen4::{default_qsa_split_k, default_qwen4_prefill_chunk};
+    const GIB: usize = 1 << 30;
+    assert_eq!(default_qwen4_prefill_chunk(1, 24 * GIB, 32_768), 512);
+    assert_eq!(default_qwen4_prefill_chunk(2, 24 * GIB, 32_768), 1024);
+    assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 32_768), 2048);
+    assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 65_536), 2048);
+    assert_eq!(default_qwen4_prefill_chunk(1, 32 * GIB, 131_072), 1024);
+    assert_eq!(default_qwen4_prefill_chunk(2, 32 * GIB, 32_768), 2048);
+    assert_eq!(default_qwen4_prefill_chunk(1, 48 * GIB, 131_072), 2048);
+    assert_eq!(default_qsa_split_k(82), 8);
+    assert_eq!(default_qsa_split_k(84), 8);
+    assert_eq!(default_qsa_split_k(128), 32);
+    assert_eq!(default_qsa_split_k(170), 32);
+}

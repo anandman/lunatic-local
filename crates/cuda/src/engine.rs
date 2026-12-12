@@ -805,7 +805,7 @@ impl CudaEngine {
         if arch == "qwen4exp" {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let ple_pref = PleModePref::from_env();
-            let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
+            let def_ch = crate::qwen4::default_qwen4_prefill_chunk(tp_size, vram0, ctx_len);
             let eff_chunk = chunk.clamp(16, def_ch);
             return Self::open_qwen4_from_loaded(&g, &sc, ctx_len, eff_chunk, n_draft, None, ple_pref, tp_size, devices_spec);
         }

@@ -495,7 +495,7 @@ impl Engine {
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or(def_qsc_chunk);
+                        let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(tp_size, vram0, ctx_usize));
                         cuda::CudaEngine::open_qwen4(
                             model,
                             ctx_usize,

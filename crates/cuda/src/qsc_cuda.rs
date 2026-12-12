@@ -319,7 +319,7 @@ impl QscLinear {
                 kernels.launch("qsc_q6kp_screen_m4", &LaunchConfig::new([g4, 1, 1], [128, 1, 1], stream), &mut sa)?;
             }
             kernels.launch("qsc_q6kp_seed", &LaunchConfig::new([m as u32, 1, 1], [32, 1, 1], stream), &mut sa)?;
-            kernels.launch("qsc_q6kp_rescore", &LaunchConfig::new([82, m as u32, 1], [128, 1, 1], stream), &mut sa)?;
+            kernels.launch("qsc_q6kp_rescore", &LaunchConfig::new([kernels.sm_count.max(64), m as u32, 1], [128, 1, 1], stream), &mut sa)?;
             kernels.launch("qsc_q6kp_finalize", &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream), &mut sa)?;
         }
         Ok(())

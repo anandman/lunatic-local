@@ -34,6 +34,29 @@ pub const QWEN4_DEFAULT_CHUNK: usize = 512;
 const QSA_SPLIT_K: usize = 8;
 const IDX_RAW_RING: usize = 4096;
 
+/// Default Qwen4 prefill chunk size by per-card VRAM and context length:
+/// - `>= 40 GiB` (A6000 / H100): `2048`
+/// - `>= 30 GiB` (RTX 5090 32 GiB): `2048` for `ctx <= 64K` (only ~0.4 GiB extra scratch with decode-only `d_part_o`),
+///   `1024` for `ctx > 64K` (preserves 128K NIAH headroom)
+/// - `< 30 GiB` (RTX 3090 24 GiB): `1024` at `TP >= 2`, `512` at `TP = 1`
+pub fn default_qwen4_prefill_chunk(tp_size: usize, total_vram_bytes: usize, ctx_len: usize) -> usize {
+    const GIB: usize = 1usize << 30;
+    if total_vram_bytes >= 40 * GIB {
+        2048
+    } else if total_vram_bytes >= 30 * GIB {
+        if ctx_len <= 65_536 || tp_size > 1 { 2048 } else { 1024 }
+    } else if tp_size > 1 {
+        1024
+    } else {
+        512
+    }
+}
+
+/// Dynamic QSA decode Split-K factor (`32` on 128+ SM GPUs like 170-SM RTX 5090 for 4x KV MLP, `8` on 82–84 SM GPUs).
+pub fn default_qsa_split_k(sm_count: u32) -> usize {
+    if sm_count >= 128 { 32 } else { QSA_SPLIT_K }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PleModePref {
     Auto,
@@ -1536,6 +1559,7 @@ pub struct Qwen4Cuda {
     pub ctx_cap: usize,
     pub chunk: usize,
     pub batch_m: usize,
+    pub qsa_split_k: usize,
     pub kv_q8: bool,
     pub has_mtp: bool,
     pub last_prefix_hit: usize,
@@ -1690,7 +1714,7 @@ impl Qwen4Cuda {
         let k0 = Kernels::load_auto(&ctx0, sm0)?;
         let k1 = Kernels::load_auto(&ctx1, sm1)?;
 
-        let max_ch = if total0.min(total1) >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let max_ch = if total0.min(total1) >= 30 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.clamp(16, max_ch);
         let max_rows = eff_chunk.max(batch_m.max(1));
         let syncs_per_step = (2 + 2 * full_cfg.n_layer() as usize + 8) as i32;
@@ -1810,10 +1834,11 @@ impl Qwen4Cuda {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { 1024 };
+        let max_ch = if total_vram >= 30 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.clamp(16, max_ch);
         let m_cap = batch_m.clamp(1, 4);
         let max_rows = eff_chunk.max(m_cap);
+        let qsa_split_k = default_qsa_split_k(kernels.sm_count);
         let has_mtp = weights.mtp.is_some();
         let mtp_vocab = weights.mtp.as_ref().map_or(0, |m| m.w_mtp_output.rows);
 
@@ -1881,7 +1906,7 @@ impl Qwen4Cuda {
             ctx_aligned,
             max_rows,
             m_cap.max(8),
-            QSA_SPLIT_K,
+            qsa_split_k,
             weights.local_vocab,
             mtp_vocab,
         )?;
@@ -1903,6 +1928,7 @@ impl Qwen4Cuda {
             ctx_cap: ctx_aligned,
             chunk: eff_chunk,
             batch_m: m_cap,
+            qsa_split_k,
             kv_q8,
             has_mtp,
             last_prefix_hit: 0,
@@ -2604,7 +2630,7 @@ impl Qwen4Cuda {
                 let idx_h = self.full_cfg.idx_n_head as i32;
                 let idx_hd = self.full_cfg.idx_head_dim as i32;
                 let top_blk = (self.full_cfg.idx_top_k / self.full_cfg.idx_kpool) as i32;
-                let sk_flags = (QSA_SPLIT_K as i32)
+                let sk_flags = (self.qsa_split_k as i32)
                     | if self.kv_q8 { 0x10000 } else { 0 }
                     | if kv_only { 0x20000 } else { 0 };
 
@@ -2689,10 +2715,10 @@ impl Qwen4Cuda {
                     } else if m > 4 && gqa_rep <= 8 {
                         self.kernels.launch("q4_qsa_sparse_prefill_tc", &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
-                        self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_decode_gqa_part", &LaunchConfig::new([nkv as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     } else {
-                        self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, QSA_SPLIT_K as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
+                        self.kernels.launch("q4_qsa_attn_splitk_part", &LaunchConfig::new([nh as u32, self.qsa_split_k as u32, m as u32], [256, 1, 1], &self.stream), &mut qa_prep)?;
                         self.kernels.launch("q4_qsa_attn_reduce_gate_q8", &LaunchConfig::new([nh as u32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_prep)?;
                     }
                 }
