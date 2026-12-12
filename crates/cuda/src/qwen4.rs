@@ -699,6 +699,8 @@ pub struct PlePreadTable {
     vals: Vec<u8>,
     pool: PreadPool,
     sync_tmp: Vec<u8>,
+    frow_tmp: Vec<f32>,
+    scratch_tmp: Vec<u8>,
     pub hits: u64,
     pub misses: u64,
 }
@@ -752,6 +754,8 @@ impl PlePreadTable {
             vals: vec![0u8; n_slots * row_bytes],
             pool,
             sync_tmp: Vec::new(),
+            frow_tmp: vec![0.0f32; row_elems],
+            scratch_tmp: vec![0u8; row_bytes],
             hits: 0,
             misses: 0,
         })
@@ -804,6 +808,8 @@ impl PlePreadTable {
     pub fn gather_into_bf16(&mut self, rows: &[u32], out_bf16: &mut [u16]) -> Result<()> {
         debug_assert_eq!(out_bf16.len(), rows.len() * self.row_elems);
         self.finish_prefetch();
+        let rb = self.row_bytes;
+
         let mut misses: Vec<(u64, usize)> = Vec::new();
         for &r_u32 in rows {
             let r = r_u32 as u64;
@@ -818,7 +824,6 @@ impl PlePreadTable {
                 }
             }
         }
-        let rb = self.row_bytes;
         if !misses.is_empty() {
             let need = misses.len() * rb;
             if self.sync_tmp.len() < need {
@@ -838,25 +843,26 @@ impl PlePreadTable {
             }
         }
 
-        let mut frow = vec![0.0f32; self.row_elems];
-        let mut scratch = vec![0u8; rb];
+        let re = self.row_elems;
+        let canon = self.canon;
+        let scale = self.scale;
         for (i, &r_u32) in rows.iter().enumerate() {
             let r = r_u32 as u64;
             let slot = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & self.cache_mask;
             if self.tags[slot] == r {
                 let off = slot * rb;
-                dequant_row(self.canon, &self.vals[off..off + rb], &mut frow);
+                dequant_row(canon, &self.vals[off..off + rb], &mut self.frow_tmp);
             } else {
-                self.file.read_exact_at(&mut scratch[..rb], self.data_offset + r * rb as u64)?;
-                dequant_row(self.canon, &scratch[..rb], &mut frow);
+                self.file.read_exact_at(&mut self.scratch_tmp[..rb], self.data_offset + r * rb as u64)?;
+                dequant_row(canon, &self.scratch_tmp[..rb], &mut self.frow_tmp);
             }
-            let dst = &mut out_bf16[i * self.row_elems..(i + 1) * self.row_elems];
-            if self.scale != 1.0 {
-                for (o, &v) in dst.iter_mut().zip(&frow) {
-                    *o = bf16::from_f32(v * self.scale).to_bits();
+            let dst = &mut out_bf16[i * re..(i + 1) * re];
+            if scale != 1.0 {
+                for (o, &v) in dst.iter_mut().zip(&self.frow_tmp) {
+                    *o = bf16::from_f32(v * scale).to_bits();
                 }
             } else {
-                for (o, &v) in dst.iter_mut().zip(&frow) {
+                for (o, &v) in dst.iter_mut().zip(&self.frow_tmp) {
                     *o = bf16::from_f32(v).to_bits();
                 }
             }
@@ -1877,6 +1883,7 @@ pub struct Qwen4Cuda {
     d_mtp_kv_cache: Option<DeviceBuffer>,
     d_idx_raw: DeviceBuffer,
     d_idx_pool: DeviceBuffer,
+    ple_bf_scratch: Vec<u16>,
     n_qsa_total: usize,
     // Prefix cache & token history
     prefix_slots: Vec<Q4PrefixSlot>,
@@ -2232,10 +2239,21 @@ impl Qwen4Cuda {
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
         let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         let max_ch = if total_vram >= 40 * (1usize << 30) { 2048 } else { 1024 };
-        let eff_chunk = chunk.clamp(16, max_ch);
+        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
+        // Auto-lift TP=1 prefill chunk 512 -> 1024 when >= 6.0 GiB VRAM remains after weight upload
+        // (e.g. Swift-Qwen4 GSQ-RCO on 24 GiB RTX 3090 -> ~7.5 GiB free after weights, zero OOM risk!).
+        let auto_ch = if tp_ep.is_none()
+            && chunk == 512
+            && free_now >= 6 * (1usize << 30)
+            && std::env::var("LUNATIC_NO_AUTO_CHUNK").ok().as_deref() != Some("1")
+        {
+            1024
+        } else {
+            chunk
+        };
+        let eff_chunk = auto_ch.clamp(16, max_ch);
         let m_cap = batch_m.clamp(1, 4);
         let has_mtp = weights.mtp.is_some();
-        let (free_now, _) = ctx.mem_info().unwrap_or((0, 0));
         let allow_m4 = has_mtp
             && m_cap >= 3
             && free_now > (512usize << 20)
@@ -2354,6 +2372,7 @@ impl Qwen4Cuda {
             d_mtp_kv_cache,
             d_idx_raw,
             d_idx_pool,
+            ple_bf_scratch: Vec::new(),
             n_qsa_total,
             prefix_slots,
             next_prefix_evict: 0,
@@ -2641,16 +2660,16 @@ impl Qwen4Cuda {
         // E9-HC fast path: saturated 1-CTA/row `w_down` + fused `SiLU + w_up + gate_mix + Q8_1_16` for `Q8_0` (`m <= 8`),
         // and R3-B1 `Q5_K` twin for `blk.40` (`m <= 2`, eliminating 42 unfused launches/round!).
         let is_q8_hc = w_down.canonical == Canonical::Q8 && w_up.canonical == Canonical::Q8;
-        let is_q5k_hc = w_down.canonical == Canonical::Q5K
-            && w_up.canonical == Canonical::Q5K
-            && m <= 4
+        let blk40_fast = m <= 4
             && ((hc * e) & 255) == 0
             && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0");
+        let is_q5k_hc = blk40_fast && w_down.canonical == Canonical::Q5K && w_up.canonical == Canonical::Q5K;
+        let is_q4k_hc = blk40_fast && w_down.canonical == Canonical::Q4K && w_up.canonical == Canonical::Q4K;
         let use_fused_hc = std::env::var("LUNATIC_FUSED_HC_Q8").ok().as_deref() != Some("0")
             && m <= 8
             && lr == 256
             && (e & 31) == 0
-            && (is_q8_hc || is_q5k_hc)
+            && (is_q8_hc || is_q5k_hc || is_q4k_hc)
             && w_down.params.is_some()
             && w_up.params.is_some()
             && w_down.cols == (hc * e) as usize
@@ -2693,12 +2712,16 @@ impl Qwen4Cuda {
                 inv_hc,
                 ..Default::default()
             };
-            if is_q5k_hc {
-                let dn_k = match m {
-                    1 => "q4_hc_down_q5k_m1",
-                    2 => "q4_hc_down_q5k_m2",
-                    3 => "q4_hc_down_q5k_m3",
-                    _ => "q4_hc_down_q5k_m4",
+            if is_q5k_hc || is_q4k_hc {
+                let dn_k = match (is_q5k_hc, m) {
+                    (true, 1) => "q4_hc_down_q5k_m1",
+                    (true, 2) => "q4_hc_down_q5k_m2",
+                    (true, 3) => "q4_hc_down_q5k_m3",
+                    (true, _) => "q4_hc_down_q5k_m4",
+                    (false, 1) => "q4_hc_down_q4k_m1",
+                    (false, 2) => "q4_hc_down_q4k_m2",
+                    (false, 3) => "q4_hc_down_q4k_m3",
+                    (false, _) => "q4_hc_down_q4k_m4",
                 };
                 unsafe {
                     self.kernels.launch(dn_k, &LaunchConfig::new([w_down.rows as u32, 1, 1], [256, 1, 1], &self.stream), &mut hd)?;
@@ -2721,11 +2744,15 @@ impl Qwen4Cuda {
                     inv_hc,
                     ..Default::default()
                 };
-                let up_k = match m {
-                    1 => "q4_hc_up_mix_q5k_m1",
-                    2 => "q4_hc_up_mix_q5k_m2",
-                    3 => "q4_hc_up_mix_q5k_m3",
-                    _ => "q4_hc_up_mix_q5k_m4",
+                let up_k = match (is_q5k_hc, m) {
+                    (true, 1) => "q4_hc_up_mix_q5k_m1",
+                    (true, 2) => "q4_hc_up_mix_q5k_m2",
+                    (true, 3) => "q4_hc_up_mix_q5k_m3",
+                    (true, _) => "q4_hc_up_mix_q5k_m4",
+                    (false, 1) => "q4_hc_up_mix_q4k_m1",
+                    (false, 2) => "q4_hc_up_mix_q4k_m2",
+                    (false, 3) => "q4_hc_up_mix_q4k_m3",
+                    (false, _) => "q4_hc_up_mix_q4k_m4",
                 };
                 return unsafe {
                     self.kernels.launch(up_k, &LaunchConfig::new([(e as u32) / 32, 1, 1], [256, 1, 1], &self.stream), &mut hu)
@@ -3376,13 +3403,27 @@ impl Qwen4Cuda {
                     return Ok(());
                 }
                 if max_pool as i32 > top_blk {
-                    let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
-                    let idx_grid = max_pool.div_ceil(8).min(idx_cap);
+                    let use_idx_tc = !use_par_topk
+                        && m > 4
+                        && idx_hd == 128
+                        && idx_h == 4
+                        && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
+                    let n_pool_max_host = (self.tok_hist.len() + m) / 4;
                     let t_is = mark(&mut prof)?;
                     unsafe {
                         if use_par_topk {
+                            let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
+                            let idx_grid = max_pool.div_ceil(8).min(idx_cap);
                             self.kernels.launch("q4_qsa_idx_score_fast", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        } else if use_idx_tc {
+                            if n_pool_max_host > top_blk as usize {
+                                let gx = (n_pool_max_host as u32).div_ceil(256);
+                                let gy = (m as u32).div_ceil(16);
+                                self.kernels.launch("q4_qsa_idx_score_tc", &LaunchConfig::new([gx, gy, 1], [128, 1, 1], &self.stream), &mut qa_idx)?;
+                            }
                         } else {
+                            let idx_cap = if use_idx_fast { 328u32 } else { u32::MAX };
+                            let idx_grid = max_pool.div_ceil(8).min(idx_cap);
                             self.kernels.launch("q4_qsa_idx_score", &LaunchConfig::new([idx_grid, 1, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                         }
                     }
@@ -3392,6 +3433,10 @@ impl Qwen4Cuda {
                         if use_par_topk {
                             self.kernels.launch("q4_qsa_idx_topk_stage1", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                             self.kernels.launch("q4_qsa_idx_topk_stage2", &LaunchConfig::new([32, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                        } else if use_idx_tc {
+                            if n_pool_max_host > top_blk as usize {
+                                self.kernels.launch("q4_qsa_idx_topk_fp16", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
+                            }
                         } else {
                             self.kernels.launch("q4_qsa_idx_topk", &LaunchConfig::new([1, m as u32, 1], [256, 1, 1], &self.stream), &mut qa_idx)?;
                         }
@@ -3400,6 +3445,11 @@ impl Qwen4Cuda {
                 }
                 let gqa_rep = nh / nkv;
                 let dense_tc = m > 4 && (self.tok_hist.len() + m) <= (top_blk as usize) * 4;
+                let sparse_tc = !dense_tc
+                    && m > 4
+                    && hd == 256
+                    && gqa_rep == 8
+                    && std::env::var("LUNATIC_QSA_SPARSE_TC").ok().as_deref() != Some("0");
                 let t_qa = mark(&mut prof)?;
                 unsafe {
                     let red_k = if use_qsa_red_fast && eff_split_k <= 64 {
@@ -3409,6 +3459,8 @@ impl Qwen4Cuda {
                     };
                     if dense_tc {
                         self.kernels.launch("q4_qsa_prefill_tc", &LaunchConfig::new([(m as u32).div_ceil(32), nh as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
+                    } else if sparse_tc {
+                        self.kernels.launch("q4_qsa_prefill_sparse_tc", &LaunchConfig::new([nkv as u32, m as u32, 1], [128, 1, 1], &self.stream), &mut qa_prep)?;
                     } else if gqa_rep <= 8 {
                         let qsa_k = if std::env::var("LUNATIC_QSA_ATTN_V3").ok().as_deref() != Some("0") {
                             "q4_qsa_decode_gqa_part_v3"
@@ -4742,11 +4794,13 @@ impl Qwen4Cuda {
                 }
                 CudaPleStore::HostPread { table } => {
                     let t_io = std::time::Instant::now();
-                    let pe_dim = self.full_cfg.ple_emb_dim() as usize;
-                    let mut ple_bf = vec![0u16; m * pe_dim];
-                    table.lock().unwrap().gather_into_bf16(&all_rows, &mut ple_bf)?;
+                    let need = m * self.full_cfg.ple_emb_dim() as usize;
+                    if self.ple_bf_scratch.len() < need {
+                        self.ple_bf_scratch.resize(need, 0);
+                    }
+                    table.lock().unwrap().gather_into_bf16(&all_rows, &mut self.ple_bf_scratch[..need])?;
                     self.ple_io_secs += t_io.elapsed().as_secs_f64();
-                    self.scratch.d_ple_emb_bf16.write_async(0, bytemuck::cast_slice(&ple_bf), &self.stream)?;
+                    self.scratch.d_ple_emb_bf16.write_async(0, bytemuck::cast_slice(&self.ple_bf_scratch[..need]), &self.stream)?;
                 }
             }
         }
@@ -5631,8 +5685,12 @@ impl Qwen4Cuda {
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();
             self.stage_trunk_inputs(slice, pos, false)?;
+            let prof_off: usize = std::env::var("LUNATIC_PREFILL_PROFILE_OFF")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let prof_pf = env_flag("LUNATIC_PREFILL_PROFILE")
-                && off == 0
+                && off == prof_off
                 && take >= 64
                 && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
             if prof_pf {
