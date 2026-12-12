@@ -145,9 +145,12 @@ cargo build --release --no-default-features --features cuda --bins
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --port 8080 --ctx 524288
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --slots 64 --ctx 4096 --host 0.0.0.0 --port 8080
 
-# Qwen4-35B-A3B (35B MoE + 20.5B PLE + 2B MTP) on 1x (180.8–191.5 tok/s MTP, 4,368 t/s pp512) or 2x RTX 3090 (221.6–224.8 tok/s MTP, 5,864 t/s pp2048, auto VramSharded PLE!):
+# Qwen4-35B-A3B / Swift-Qwen4-35B-A3B (35B MoE + 20.5B PLE + 2B MTP) on 1x (180.8–191.5 tok/s MTP, 4,368 t/s pp512) or 2x RTX 3090 (221.6–224.8 tok/s MTP, 5,864 t/s pp2048, auto VramSharded PLE when shard fits!):
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 1 --port 8080 --ctx 131072
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 2 --port 8080 --ctx 131072
+# Swift-Qwen4-35B-A3B GGUF with standalone engram/ngram PLE table (or direct HF safetensors dir with fused 3D experts on CUDA TP=1):
+./target/release/lunatic-local serve models/Swift-Qwen4-35B-A3B-GSQ-RCO.gguf --ple models/engram/engram-bf16.gguf_file --reasoning-effort xhigh --tp 2 --port 8080 --ctx 131072
+./target/release/lunatic-local serve /path/to/Swift-Qwen4-35B-A3B --reasoning-effort xhigh --port 8080 --ctx 131072
 
 # RecursiveSI Flint v1.1 (39.8B NVFP4 MoE) on 1x (227.8 t/s, 5,459 t/s pp4096) or 2x RTX 3090 (239.4 t/s, 7,639 t/s pp4096, 10.8 GiB/card):
 ./target/release/lunatic-local serve models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf --tp 1 --port 8080 --ctx 131072
@@ -266,7 +269,7 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
+lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple <ple.gguf>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -353,6 +356,7 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 | `INK_ASCII_SL_BONUS` | `1.10` | Score multiplier for printable ASCII/code byte-BPE tokens when building the `32K` `MtpShortlist` from `tokenizer.json`. |
 | `--tp 1\|2` / `LUNATIC_TP` | `1` | Shard inference across `1` or `2` CUDA GPUs via zero-NCCL PCIe posted-write CUDA Graphs (`PeerBarPush` / `HostMappedPush`). |
 | `--devices d0[,d1]` / `LUNATIC_DEVICES` | *auto co-quadrant* | Explicit CUDA device ordinals (defaults to auto-detecting a co-root-complex PCIe GPU pair when `--tp 2`). |
+| `--ple <path>` / `LUNATIC_PLE_PATH` | *sibling shard-2* | Explicit Qwen4 PLE/Engram GGUF shard path (e.g. standalone `engram/*.gguf_file` for `Swift-Qwen4-35B-A3B` GGUFs); `--ple-gpu`/`--ple-cpu` still override auto VRAM placement (which checks actual PLE byte size per card at both `TP=1` and `TP=2`). |
 
 ## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
 
@@ -390,9 +394,11 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host against clean upstr
 
 | GPUs | Engine / PLE Mode | `pp512` | `pp2048` | `tg128` Lossless MTP | Plain (`m=1`) | `125K` Sparse-QSA NIAH & Turn-2 Prefix Cache | PPL (`README.md`) | VRAM / Card |
 |---:|---|---:|---:|---:|---:|---|---:|---:|
-| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`HostPread` PLE, `IMMA.16832` + `WY32` + `Q6KP`, `nd=2`)** | **4,368.4 t/s** *(**+43.6%**!)* | **4,246.9 t/s** *(**+20.8%**!)* | **180.8–191.5 t/s** *(**+38–46%**!)* | **154.93 t/s** *(**+18.0%**!)* | **PASS** (`582139`, **101.7 t/s** dec, **128.8 ms** Turn-2 TTFT) | **6.0972** | **19.10–19.97 GiB** *(21.17 @ 128K)* |
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`Qwen4 UD-IQ4_XS`, `HostPread` PLE, `nd=2`)** | **4,368.4 t/s** *(**+43.6%**!)* | **4,078.7 t/s** *(**+16.0%**!)* | **241.3 t/s** *(**+83.7%**!)* | **165.5 t/s** *(**+26.0%**!, 24/24)* | **PASS** (`582139`, **3,589 t/s** `125K` pf [`34.8s`], **207 t/s** dec, **53.1 ms** TTFT) | **6.0972** | **20.39–21.46 GiB** |
+| **1× 3090** (`TP=1`) | **`lunatic-local` CUDA (`Swift-Qwen4 GSQ-RCO IQ3_S`, `HostPread` PLE, `nd=2`)** | **3,824.9 t/s** | **4,373.8 t/s** *(auto `chunk=1024`)* | **252.4–277.3 t/s** | **188.2 t/s** | **PASS** (`582139`, **3,880 t/s** `125K` pf [`32.2s`], **222 t/s** dec, **55.0 ms** TTFT) | — | **16.62–17.59 GiB** |
 | **1× 3090** | `llama.cpp` `0a59041` CUDA (`llama-bench -ngl 99 -fa 1`) | 3,041.0 t/s | 3,515.4 t/s | — | 131.35 t/s | — | ~6.10 | ~20.2 GiB |
-| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`VramSharded` PLE + DMA FP8 + `Q6KP`, `nd=2`)** | **5,139.4 t/s** *(**+31.1%**!)* | **5,864.2 t/s** *(**+19.4%**!)* | **221.6–224.8 t/s** *(**+68–71%**!, 24/24 exact)* | **177.04 t/s** *(**+34.6%**!)* | **PASS** (`582139`, **121.5 t/s** depth dec, **105.3 ms** Turn-2 TTFT) | **6.1461** | **15.56–16.34 GiB** *(16.75 @ 128K)* |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`Qwen4 UD-IQ4_XS`, `VramSharded` PLE, `nd=2`)** | **5,139.4 t/s** *(**+31.1%**!)* | **5,947.9 t/s** *(**+21.1%**!)* | **299.7 t/s** *(**2.28×**!, 24/24)* | **211.9 t/s** *(**+61.1%**!, 24/24)* | **PASS** (`582139`, **5,388 t/s** `125K` pf [`23.2s`], **251 t/s** dec, **40.4 ms** TTFT) | **6.1461** | **16.31–16.88 GiB** |
+| **2× 3090** (`TP=2` PCIe) | **`lunatic-local` CUDA (`Swift-Qwen4 GSQ-RCO IQ3_S`, `VramSharded` PLE, `nd=2`)** | **4,894.7 t/s** | **5,623.3 t/s** | **318.5 t/s** | **243.6 t/s** | **PASS** (`582139`, **5,141 t/s** `125K` pf [`24.3s`], **278–305 t/s** dec, **41.8 ms** TTFT) | — | **14.33–14.84 GiB** |
 | **2× 3090** (PCIe) | `llama.cpp` `0a59041` CUDA (`-sm row` / `-sm layer`) | 3,921.0 t/s | 4,912.6 t/s | *`-sm row` fails to load* | 131.54 t/s *(0% scaling)* | — | — | ~15.8 GiB |
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `VramSharded` PLE, `16,731 MiB / card` @ `ctx=32K`): `/v1/chat/completions` **`133.8 tok/s`** greedy / **`90.0 tok/s`** sampled, SSE early-disconnect + `/v1/messages` (`17*19=323`) in **`133.5 ms`**, `/v1/decisions` (`3` Qs sharing GPU `PrefixSlot`) in **`360.4 ms`** (`120 ms/q`), and `/v1/systemone` (`2` Qs) in **`263.8 ms`**.

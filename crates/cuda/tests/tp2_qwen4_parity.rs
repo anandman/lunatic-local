@@ -506,7 +506,45 @@ fn tp1_and_tp2_qwen4_hostpread_vramsharded_mtp_and_prefix_cache_match() -> Resul
         assert!(st_m.drafted > 0);
     }
 
+    // 6. Standalone `.gguf_file` PLE override (e.g. `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file` via `--ple`)!
+    let standalone_ple = tmp.path().join("Swift-Qwen4-ngram-Q8_0.gguf_file");
+    std::fs::copy(&shard2, &standalone_ple)?;
+    let mut eng_ple_ov = CudaEngine::open_qwen4_from_loaded(
+        &g,
+        &sc,
+        128,
+        32,
+        1,
+        Some(&standalone_ple),
+        PleModePref::CpuPread,
+        1,
+        Some("0"),
+    )?;
+    let (l_ov, _) = eng_ple_ov.eval_logits(&prompt)?;
+    check_cos("TP1 standalone .gguf_file --ple override", &l_tp1, &l_ov);
+
     Ok(())
+}
+
+#[test]
+fn auto_vram_ple_tp2_policy_protects_24gib_on_bf16_and_q8_and_enables_iq4nl() {
+    use cuda::qwen4::should_auto_vram_ple_tp2;
+    const GIB: usize = 1 << 30;
+    let sharded_iq4xs = 18_500_000_000u64;
+    let replicated_iq4xs = 1_000_000_000u64;
+    let ple_iq4nl = 12_370_000_000u64;      // ~11.52 GiB (Swift IQ4_NL / UD-IQ4_XS)
+    let ple_q8 = 23_360_000_000u64;         // ~21.76 GiB (Swift Q6_K / Q8_0)
+    let ple_bf16 = 43_980_000_000u64;       // ~40.96 GiB (Swift GSQ-RCO BF16)
+
+    // 2x RTX 3090 (24 GiB, ~23.2 GiB free): IQ4_XS + 11.52 GiB IQ4_NL PLE @ 128K fits (~18.7 GiB/card) -> VramSharded!
+    assert!(should_auto_vram_ple_tp2(23 * GIB, sharded_iq4xs, replicated_iq4xs, ple_iq4nl, 131_072));
+    // 2x RTX 3090 + GSQ-RCO-IQ3_S (16.6 GB trunk) + 40.96 GB BF16 PLE -> safe HostPread (would OOM at ~29 GiB/card!)
+    assert!(!should_auto_vram_ple_tp2(23 * GIB, 15_500_000_000, 1_100_000_000, ple_bf16, 32_768));
+    // 2x RTX 3090 + Q6_K (27.2 GiB trunk) + 21.76 GiB Q8_0 PLE -> safe HostPread (would OOM at ~27 GiB/card!)
+    assert!(!should_auto_vram_ple_tp2(23 * GIB, 26_000_000_000, 1_200_000_000, ple_q8, 32_768));
+    // 2x RTX A6000 (48 GiB, ~47 GiB free): BOTH GSQ-RCO BF16 PLE and Q8_0 + Q8_0 PLE fit -> VramSharded!
+    assert!(should_auto_vram_ple_tp2(47 * GIB, 15_500_000_000, 1_100_000_000, ple_bf16, 131_072));
+    assert!(should_auto_vram_ple_tp2(47 * GIB, 34_000_000_000, 1_600_000_000, ple_q8, 131_072));
 }
 
 #[test]

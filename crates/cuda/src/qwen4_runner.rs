@@ -307,8 +307,28 @@ impl Qwen4Cuda {
         chunk: usize,
         opts: CudaOpts,
     ) -> Result<Self> {
+        Self::open_with_device(dir, draft_path, ctx_len, chunk, opts, None)
+    }
+
+    pub fn open_with_device(
+        dir: &Path,
+        draft_path: Option<&Path>,
+        ctx_len: usize,
+        chunk: usize,
+        opts: CudaOpts,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
         let cfg = Qwen4HfConfig::load(dir)?;
-        let dev = Device::get(0)?;
+        let dev = if let Some(spec) = devices_spec.filter(|s| !s.trim().is_empty()) {
+            let first = spec
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .ok_or_else(|| anyhow::anyhow!("invalid --devices spec {spec:?}"))?;
+            Device::get(first)?
+        } else {
+            Device::get(0)?
+        };
         let device_name = dev.name()?;
         let sm = Sm::from_cc(dev.compute_capability()?);
         let ctx = Context::primary(&dev)?;

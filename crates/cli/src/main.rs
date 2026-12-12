@@ -71,6 +71,9 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    if let Some(ple) = flag_str("--ple") {
+        std::env::set_var("LUNATIC_PLE_PATH", ple);
+    }
     let ple_gpu = args.iter().any(|a| a == "--ple-gpu");
     let ple_cpu = args.iter().any(|a| a == "--ple-cpu");
     if ple_gpu {
@@ -278,7 +281,7 @@ fn main() -> Result<()> {
             let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));
             println!(
-                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone)",
+                "serving on {bind_addr} (ctx {ctx}, {summary}{}; /v1/completions, /v1/chat/completions, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)",
                 if has_vision { ", vision=mmproj" } else { "" },
             );
             tokio_main(bind_addr, default_effort, engine)?;

@@ -70,6 +70,26 @@ LUNATIC_SLOTS=64 ./target/release/lunatic-local serve ./Qwen4-35B-A3B-NVFP4 \
 ./target/release/perf_qwen4_cuda --model ./Qwen4-35B-A3B-NVFP4 --no-draft --ctx 66000 --chunk 4096 --niah 64000
 ```
 
+## Swift-Qwen4-35B-A3B on RTX 5090 (`sm_120a`, 32 GB)
+
+`lunatic-local` supports **`Swift-Qwen4-35B-A3B`** on RTX 5090 in both native HuggingFace safetensors (Transformers v5 fused-3D experts) and quantized GGUF (`GSQ-RCO IQ3_S` / `UD-IQ4_XS` / `Q4_K_M`) with `BK=128` `IMMA32`, `chunk=2048/4096`, `sm_120a` PDL, and deterministic QSA top-k:
+
+```bash
+# 1. Native HuggingFace safetensors (ukisai/Swift-Qwen4-35B-A3B, on-load GPU NVFP4 ~21 GiB VRAM, chunk=4096)
+./target/release/lunatic-local serve ./Swift-Qwen4-35B-A3B \
+  --ctx 32768 --port 8080
+
+# 2. Quantized GGUF + external PLE table (HostMmap zero-copy default, ~17 GiB VRAM, chunk=2048)
+./target/release/lunatic-local serve ./Swift-Qwen4-35B-A3B-IQ3_S.gguf \
+  --ple ./Swift-Qwen4-35B-A3B-engram-IQ4_NL.gguf_file \
+  --ctx 32768 --n-draft 2 --port 8080
+
+# 3. Quantized GGUF with full 20.5B IQ4_NL PLE pinned in 32 GB RTX 5090 VRAM (~29 GiB total, zero host I/O!)
+./target/release/lunatic-local serve ./Swift-Qwen4-35B-A3B-IQ3_S.gguf \
+  --ple ./Swift-Qwen4-35B-A3B-engram-IQ4_NL.gguf_file \
+  --ple-gpu --ctx 32768 --n-draft 2 --port 8080
+```
+
 ## Architecture Highlights
 
 - **4-Stream Hyper-Connections (`qwen4_hc_ple.cu`):** Fused hardware FP8→F16 Tensor-Core `q4_hc_up_mix_tc`, Split-K=8 Tensor-Core `q4_hc_down_splitk_fp8` (plus opt-in zero-smem `q4_hc_down_m1_fp8` via `Q4_HC_DOWN_M1=1`), and Layer-2 zero-copy `mmap` PLE Engram (`q4_ple_gate_norm`, `q4_ple_conv_add`, `q4_ple_commit_hist`).

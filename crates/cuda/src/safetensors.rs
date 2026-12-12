@@ -65,6 +65,7 @@ pub struct TensorView {
 }
 
 pub struct Safetensors {
+    paths: Vec<PathBuf>,
     maps: Vec<Mmap>,
     index: HashMap<String, TensorView>,
 }
@@ -165,7 +166,18 @@ impl Safetensors {
             }
             maps.push(map);
         }
-        Ok(Self { maps, index })
+        Ok(Self {
+            paths: paths.to_vec(),
+            maps,
+            index,
+        })
+    }
+
+    /// Returns `(shard_path, file_byte_offset, byte_len)` for a tensor so callers can advise
+    /// OS page-cache prefetch (`POSIX_FADV_WILLNEED`) strictly on the tensor's own file range.
+    pub fn tensor_file_range(&self, name: &str) -> Option<(PathBuf, u64, u64)> {
+        let e = self.index.get(name)?;
+        Some((self.paths[e.file].clone(), e.start as u64, (e.end - e.start) as u64))
     }
 
     pub fn has(&self, name: &str) -> bool {
