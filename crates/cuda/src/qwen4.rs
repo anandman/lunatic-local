@@ -1941,6 +1941,66 @@ pub fn should_auto_vram_ple_tp1(
     (free_vram_bytes as u64) >= req
 }
 
+/// Auto-enable `VramSharded` PLE at `TP=2` only when each card safely fits sharded trunk + sharded PLE + KV + scratch.
+/// Protects dual 24 GiB RTX 3090 cards from OOM on large shard-2 PLE tables (e.g. 40.96 GB BF16 GSQ-RCO or 21.76 GB Q8_0)
+/// while keeping automatic VRAM PLE active for compact `IQ4_NL` (~11.5 GiB -> 5.76 GiB/card) and on 48+ GiB cards!
+pub fn should_auto_vram_ple_tp2(
+    free_min_bytes: usize,
+    sharded_trunk_bytes: u64,
+    replicated_trunk_bytes: u64,
+    ple_file_bytes: u64,
+    ctx_len: usize,
+) -> bool {
+    const GIB: u64 = 1u64 << 30;
+    if ple_file_bytes == 0 || (free_min_bytes as u64) < 17 * GIB {
+        return false;
+    }
+    let trunk_per_card = sharded_trunk_bytes.div_ceil(2).saturating_add(replicated_trunk_bytes);
+    let ple_per_card = ple_file_bytes.div_ceil(2);
+    // Q8_0 KV at TP=2 (1 KV head/card x 10 QSA + 2 KV heads MTP) ~ 13.5 KiB/tok, plus 2.0 GiB scratch/driver headroom.
+    let kv_est_bytes = (ctx_len as u64).saturating_mul(14_336);
+    let margin = 2 * GIB;
+    let req = trunk_per_card
+        .saturating_add(ple_per_card)
+        .saturating_add(kv_est_bytes)
+        .saturating_add(margin);
+    (free_min_bytes as u64) >= req
+}
+
+fn qwen4_trunk_vram_split(g: &Gguf, cfg: &Qwen4CudaConfig) -> (u64, u64) {
+    let n_trunk = cfg.n_layer();
+    let mtp_pfx = format!("blk.{n_trunk}.");
+    let mut sharded = 0u64;
+    let mut replicated = 0u64;
+    for t in &g.tensors {
+        if t.name == "token_embd.weight" || t.name.starts_with("per_layer_token_embd.") {
+            continue;
+        }
+        let is_mtp = t.name.starts_with(&mtp_pfx);
+        let is_sharded = !is_mtp
+            && (t.name == "output.weight"
+                || t.name.ends_with("attn_qkv_gate.weight")
+                || t.name.ends_with("ssm_beta_alpha.weight")
+                || t.name.ends_with("ssm_out.weight")
+                || t.name.ends_with("attn_q.weight")
+                || t.name.ends_with("attn_k.weight")
+                || t.name.ends_with("attn_v.weight")
+                || t.name.ends_with("attn_output.weight")
+                || t.name.ends_with("ffn_gate_exps.weight")
+                || t.name.ends_with("ffn_up_exps.weight")
+                || t.name.ends_with("ffn_down_exps.weight")
+                || t.name.ends_with("ffn_gate_shexp.weight")
+                || t.name.ends_with("ffn_up_shexp.weight")
+                || t.name.ends_with("ffn_down_shexp.weight"));
+        if is_sharded {
+            sharded = sharded.saturating_add(t.nbytes);
+        } else {
+            replicated = replicated.saturating_add(t.nbytes);
+        }
+    }
+    (sharded, replicated)
+}
+
 impl Qwen4Cuda {
     #[allow(clippy::too_many_arguments)]
     pub fn open_on_device(
@@ -2047,12 +2107,26 @@ impl Qwen4Cuda {
             && full_cfg.ple_n_heads > 0
             && full_cfg.ple_n_heads % 2 == 0
             && full_cfg.ple_emb_dim() % 64 == 0;
-        // Auto-enable VramSharded PLE at TP=2 whenever each card has >= 18 GiB total free before model load
-        // (leaving >= 7.0 GiB free after sharded weights + 128K Q8_0 KV!)
+        let (sharded_trunk_bytes, replicated_trunk_bytes) = qwen4_trunk_vram_split(g, &full_cfg);
+        let ple_file_bytes = ple_file
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        // Auto-enable VramSharded PLE at TP=2 only when per-card trunk + half-PLE + KV + headroom fits safely!
         let want_vram_ple = match ple_pref {
             PleModePref::GpuVram => can_shard_ple,
             PleModePref::CpuPread => false,
-            PleModePref::Auto => can_shard_ple && free0_before.min(free1_before) >= 17 * (1usize << 30),
+            PleModePref::Auto => {
+                can_shard_ple
+                    && should_auto_vram_ple_tp2(
+                        free0_before.min(free1_before),
+                        sharded_trunk_bytes,
+                        replicated_trunk_bytes,
+                        ple_file_bytes,
+                        ctx_len,
+                    )
+            }
         };
 
         let w0 = Qwen4Weights::load(&ctx0, g, sc, &full_cfg, &local_cfg, None, 0, 2, want_vram_ple, load_mtp)?;
@@ -2116,12 +2190,18 @@ impl Qwen4Cuda {
         if let Some(ov) = ple_override {
             return Ok(Some(ov.to_path_buf()));
         }
+        if let Ok(env_p) = std::env::var("LUNATIC_PLE_PATH") {
+            let trimmed = env_p.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(PathBuf::from(trimmed)));
+            }
+        }
         if g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
             return Ok(Some(g.path.clone()));
         }
         let cand = default_ple_path(&g.path).ok_or_else(|| {
             anyhow!(
-                "Qwen4 PLE table not found next to {} (expected -00002-of-00002.gguf or pass --ple)",
+                "Qwen4 PLE table not found next to {} (expected -00002-of-00002.gguf or pass --ple <path>)",
                 g.path.display()
             )
         })?;

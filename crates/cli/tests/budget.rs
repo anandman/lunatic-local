@@ -70,6 +70,19 @@ fn qwen4_tp1_budget_policy_matches_48gib_ple_threshold() {
     assert!(!should_auto_vram_ple_tp1_gib(48.0, 35 * GIB, 20 * GIB, 4_096));
 }
 
+#[test]
+fn qwen4_tp2_budget_policy_protects_24gib_for_bf16_and_q8_ple() {
+    use lunatic_local::budget::should_auto_vram_ple_tp2_gib;
+    let ple_iq4nl = 12_370_000_000u64;
+    let ple_q8 = 23_360_000_000u64;
+    let ple_bf16 = 43_980_000_000u64;
+    assert!(should_auto_vram_ple_tp2_gib(24.0, 18_500_000_000, 1_000_000_000, ple_iq4nl, 131_072));
+    assert!(!should_auto_vram_ple_tp2_gib(24.0, 15_500_000_000, 1_100_000_000, ple_bf16, 32_768));
+    assert!(!should_auto_vram_ple_tp2_gib(24.0, 26_000_000_000, 1_200_000_000, ple_q8, 32_768));
+    assert!(should_auto_vram_ple_tp2_gib(48.0, 15_500_000_000, 1_100_000_000, ple_bf16, 131_072));
+    assert!(should_auto_vram_ple_tp2_gib(48.0, 34_000_000_000, 1_600_000_000, ple_q8, 131_072));
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore]

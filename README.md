@@ -145,9 +145,12 @@ cargo build --release --no-default-features --features cuda --bins
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --port 8080 --ctx 524288
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --slots 64 --ctx 4096 --host 0.0.0.0 --port 8080
 
-# Qwen4-35B-A3B (35B MoE + 20.5B PLE + 2B MTP) on 1x (180.8–191.5 tok/s MTP, 4,368 t/s pp512) or 2x RTX 3090 (221.6–224.8 tok/s MTP, 5,864 t/s pp2048, auto VramSharded PLE!):
+# Qwen4-35B-A3B / Swift-Qwen4-35B-A3B (35B MoE + 20.5B PLE + 2B MTP) on 1x (180.8–191.5 tok/s MTP, 4,368 t/s pp512) or 2x RTX 3090 (221.6–224.8 tok/s MTP, 5,864 t/s pp2048, auto VramSharded PLE when shard fits!):
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 1 --port 8080 --ctx 131072
 ./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --tp 2 --port 8080 --ctx 131072
+# Swift-Qwen4-35B-A3B GGUF with standalone engram/ngram PLE table (or direct HF safetensors dir with fused 3D experts on CUDA TP=1):
+./target/release/lunatic-local serve models/Swift-Qwen4-35B-A3B-GSQ-RCO.gguf --ple models/engram/engram-bf16.gguf_file --reasoning-effort xhigh --tp 2 --port 8080 --ctx 131072
+./target/release/lunatic-local serve /path/to/Swift-Qwen4-35B-A3B --reasoning-effort xhigh --port 8080 --ctx 131072
 
 # RecursiveSI Flint v1.1 (39.8B NVFP4 MoE) on 1x (227.8 t/s, 5,459 t/s pp4096) or 2x RTX 3090 (239.4 t/s, 7,639 t/s pp4096, 10.8 GiB/card):
 ./target/release/lunatic-local serve models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf --tp 1 --port 8080 --ctx 131072
@@ -266,7 +269,7 @@ curl -s http://127.0.0.1:8080/v1/systemone \
 lunatic-local sidecar build <model.gguf> [--align N]
 lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
 lunatic-local bench <model.gguf> [--iters N]
-lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
+lunatic-local serve <model.gguf | ckpt_dir> [--tp 1|2] [--devices <d0[,d1]>] [--ple <ple.gguf>] [--ple-gpu|--ple-cpu] [--mmproj <mmproj.gguf>] [--no-mmproj] [--draft <dspark.gguf>] [--no-draft] [--n-draft N] [--slots N] [--spec-margin F] [--bf16] [--kv-bf16] [--kv-fp8] [--chunk N] [--host IP] [--port N] [--ctx N] [--reasoning-effort LEVEL]
 ```
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
@@ -353,6 +356,7 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 | `INK_ASCII_SL_BONUS` | `1.10` | Score multiplier for printable ASCII/code byte-BPE tokens when building the `32K` `MtpShortlist` from `tokenizer.json`. |
 | `--tp 1\|2` / `LUNATIC_TP` | `1` | Shard inference across `1` or `2` CUDA GPUs via zero-NCCL PCIe posted-write CUDA Graphs (`PeerBarPush` / `HostMappedPush`). |
 | `--devices d0[,d1]` / `LUNATIC_DEVICES` | *auto co-quadrant* | Explicit CUDA device ordinals (defaults to auto-detecting a co-root-complex PCIe GPU pair when `--tp 2`). |
+| `--ple <path>` / `LUNATIC_PLE_PATH` | *sibling shard-2* | Explicit Qwen4 PLE/Engram GGUF shard path (e.g. standalone `engram/*.gguf_file` for `Swift-Qwen4-35B-A3B` GGUFs); `--ple-gpu`/`--ple-cpu` still override auto VRAM placement (which checks actual PLE byte size per card at both `TP=1` and `TP=2`). |
 
 ## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
 

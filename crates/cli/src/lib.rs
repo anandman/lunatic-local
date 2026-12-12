@@ -91,6 +91,7 @@ KEY `serve` OPTIONS:
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
   --devices <d0[,d1]>             CUDA device ordinals (e.g. `0,1` for TP=2)
+  --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
 
 HTTP ENDPOINTS (`lunatic-local serve`):
@@ -133,7 +134,7 @@ OPTIONS:
   --port <PORT>                   TCP port [default: 8080]
   --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     Concurrent KV slots for continuous batching [default: 1]
-  --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `max`)
+  --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
   --draft <PATH>                  Path to speculative draft `.gguf` (e.g. DSpark GGUF)
@@ -145,6 +146,7 @@ OPTIONS:
   --kv-bf16 | --kv-fp8            KV cache precision override
   --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
   --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
+  --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
   --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
 
 ENDPOINTS:
@@ -171,6 +173,7 @@ OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
   --slots <N>                     Number of concurrent KV slots [default: 1]
   --tp <1|2>                      Tensor-parallel shard count [default: 1]
+  --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
 "
         ),
         HelpTopic::Sidecar => format!(
@@ -267,6 +270,25 @@ mod tests {
             .collect();
         let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "/models/Qwen3.6-35B-A3B.gguf"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_ple_flag_before_and_after_model() {
+        let args: Vec<String> = [
+            "serve",
+            "--ple",
+            "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file",
+            "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+            "--reasoning-effort",
+            "xhigh",
+            "--tp",
+            "2",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+        assert_eq!(pos, vec!["serve", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"]);
     }
 
     #[test]

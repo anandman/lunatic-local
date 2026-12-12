@@ -71,6 +71,9 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    if let Some(ple) = flag_str("--ple") {
+        std::env::set_var("LUNATIC_PLE_PATH", ple);
+    }
     let ple_gpu = args.iter().any(|a| a == "--ple-gpu");
     let ple_cpu = args.iter().any(|a| a == "--ple-cpu");
     if ple_gpu {

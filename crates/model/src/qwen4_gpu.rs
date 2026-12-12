@@ -756,14 +756,21 @@ impl Qwen4Gpu {
 
         // Open lazy SSD PLE table if model uses PLE
         let ple_table = if cfg.ple_layer.is_some() {
+            let env_ple = std::env::var("LUNATIC_PLE_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
             let p = if let Some(ov) = ple_path_override {
                 ov.to_path_buf()
+            } else if let Some(ep) = env_ple {
+                ep
             } else if g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
                 g.path.clone()
             } else {
                 default_ple_path(&g.path).ok_or_else(|| {
                     anyhow!(
-                        "Qwen4 PLE table not found next to {} (expected -00002-of-00002.gguf or pass --ple)",
+                        "Qwen4 PLE table not found next to {} (expected -00002-of-00002.gguf or pass --ple <path>)",
                         g.path.display()
                     )
                 })?

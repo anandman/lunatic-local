@@ -438,8 +438,21 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
+                    if tp_size > 1 {
+                        bail!(
+                            "HuggingFace safetensors Qwen4 directories ({}) currently run on a single GPU (TP=1, ~20 GiB VRAM after on-load FP8/NVFP4 quantization). Pass --tp 1 (with optional --devices <id>), or use a Qwen4 / Swift-Qwen4 GGUF checkpoint for --tp 2.",
+                            model.display()
+                        );
+                    }
                     let eff_chunk = chunk.unwrap_or(2048);
-                    let runner = cuda::Qwen4Cuda::open(model, draft_path, ctx_usize, eff_chunk, opts)?;
+                    let runner = cuda::Qwen4Cuda::open_with_device(
+                        model,
+                        draft_path,
+                        ctx_usize,
+                        eff_chunk,
+                        opts,
+                        devices_spec,
+                    )?;
                     let extra_stops = tok.extra_stops().to_vec();
                     let model_name = model
                         .file_name()
