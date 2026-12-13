@@ -582,6 +582,27 @@ LF_KERNEL(tp2_dma_sync_flag, Tp2AllReduceArgs) {
     while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
 }
 
+// Wave 4B: Split signal & wait for Full-Duplex 4-Slice Pipelined PCIe DMA AllReduce!
+// `sync_idx` encodes `(sub << 16) | real_sync_idx` (`sub in 0..3`, using cacheline slots `rem_flag[sub]` / `loc_flag[sub]`).
+LF_KERNEL(tp2_dma_signal_sub, Tp2AllReduceArgs) {
+    int sub = (a.sync_idx >> 16) & 15;
+    int sidx = a.sync_idx & 0xFFFF;
+    int slot = sidx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)sidx;
+    uint64_t* rem_flag = a.remote_flags + slot * 16 + sub;
+    __threadfence_system();
+    tp2_st_release_sys_u64(rem_flag, seq);
+}
+
+LF_KERNEL(tp2_dma_wait_sub, Tp2AllReduceArgs) {
+    int sub = (a.sync_idx >> 16) & 15;
+    int sidx = a.sync_idx & 0xFFFF;
+    int slot = sidx & (TP2_RING_SLOTS - 1);
+    uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)sidx;
+    const uint64_t* loc_flag = a.local_flags + slot * 16 + sub;
+    while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
+}
+
 // Stage 3a (FP8): Unpack peer FP8 E4M3 from local GDDR6X `local_inbox_base` (`d_dma_stage`) + sum `local_in` (+ optional `residual_in`) -> `sum_out`.
 // `grid = [ctas, 1, 1], block = [256, 1, 1]`.
 LF_KERNEL(tp2_dma_unpack_sum_fp8, Tp2AllReduceArgs) {

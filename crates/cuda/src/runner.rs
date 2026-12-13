@@ -1312,8 +1312,8 @@ impl InklingCuda {
         let mtp1 = load_rank_mtp(&ctx1, &s1, &k1, &mut w1)?;
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0]), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1]), false)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1397,8 +1397,8 @@ impl InklingCuda {
         };
         let has_mtp = mtp0.is_some() && mtp1.is_some();
 
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0]), false)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1]), false)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {

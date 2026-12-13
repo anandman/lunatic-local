@@ -2,8 +2,9 @@
 //! startup transport auto-tuner, and CUDA-Graph-capturable communication ring handles.
 
 use crate::params::{Tp2AllReduceArgs, Tp2StepArgs, Tp2VocabRedArgs};
-use crate::runtime::{Context, Device, DeviceBuffer, HostMappedBuffer, Kernels, LaunchConfig, Stream};
+use crate::runtime::{Context, Device, DeviceBuffer, Event, HostMappedBuffer, Kernels, LaunchConfig, Stream};
 use anyhow::{bail, ensure, Result};
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const TP2_RING_SLOTS: usize = 4;
@@ -236,7 +237,7 @@ pub fn resolve_tp_devices(tp_size: usize, explicit_devices: Option<&str>) -> Res
 }
 
 /// Per-rank device pointers bound into `tp_comm.cu` kernels (valid across CUDA Graph captures).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct TpRankEndpoints {
     pub rank: usize,
     pub mode: TpTransportMode,
@@ -250,6 +251,10 @@ pub struct TpRankEndpoints {
     pub remote_inbox_host: usize,
     pub local_inbox_host: usize,
     pub dma_stage_ptr: u64,
+    pub dma_stage_bytes: usize,
+    pub dma_rx_stream: Option<Arc<Stream>>,
+    pub dma_ev_start: Option<Arc<Event>>,
+    pub dma_ev_done: Option<Arc<Event>>,
     pub remote_flags: u64,
     pub local_flags: u64,
     pub remote_pkt_base: u64,
@@ -350,6 +355,48 @@ impl TpRankEndpoints {
                 {
                     let rem_host = (self.remote_inbox_host + slot_byte_off) as *mut u8;
                     let loc_host = (self.local_inbox_host + slot_byte_off) as *const u8;
+                    let rx_stage_off = (pack_bytes + 255) & !255;
+                    let use_pipe = total >= 131_072
+                        && rx_stage_off + pack_bytes <= self.dma_stage_bytes
+                        && self.dma_rx_stream.is_some()
+                        && std::env::var("LUNATIC_TP_DMA_PIPE").ok().as_deref() != Some("0");
+                    if use_pipe {
+                        // Wave 4B: Full-Duplex 4-Slice Pipelined PCIe Gen4 DMA AllReduce!
+                        // Overlaps TX `DtoH(slice s+1)` on `stream` with RX `HtoD(slice s)` on `dma_rx_stream`
+                        // using disjoint `dma_tx` and `dma_rx` staging halves (zero race, zero CPU sync!).
+                        let rx_stream = self.dma_rx_stream.as_ref().unwrap();
+                        let ev_start = self.dma_ev_start.as_ref().unwrap();
+                        let ev_done = self.dma_ev_done.as_ref().unwrap();
+                        let dma_tx = self.dma_stage_ptr;
+                        let dma_rx = self.dma_stage_ptr + rx_stage_off as u64;
+                        let mut pa = a;
+                        pa.remote_inbox_base = dma_tx;
+                        let mut ua = a;
+                        ua.local_inbox_base = dma_rx;
+
+                        const N_SLICES: usize = 4;
+                        let slice_bytes = (pack_bytes / N_SLICES) & !255;
+                        unsafe {
+                            kernels.launch("tp2_dma_pack_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut pa)?;
+                            ev_start.record(stream)?;
+                            ev_start.wait_on(rx_stream)?;
+
+                            for s in 0..N_SLICES {
+                                let off = s * slice_bytes;
+                                let len = if s + 1 == N_SLICES { pack_bytes - off } else { slice_bytes };
+                                let mut fa = a;
+                                fa.sync_idx = sync_idx | ((s as i32) << 16);
+                                crate::runtime::copy_dtoh_raw_async(rem_host.add(off), dma_tx + off as u64, len, stream)?;
+                                kernels.launch("tp2_dma_signal_sub", &LaunchConfig::new([1, 1, 1], [1, 1, 1], stream), &mut fa)?;
+                                kernels.launch("tp2_dma_wait_sub", &LaunchConfig::new([1, 1, 1], [1, 1, 1], rx_stream), &mut fa)?;
+                                crate::runtime::copy_htod_raw_async(dma_rx + off as u64, loc_host.add(off), len, rx_stream)?;
+                            }
+                            ev_done.record(rx_stream)?;
+                            ev_done.wait_on(stream)?;
+                            kernels.launch("tp2_dma_unpack_sum_fp8", &LaunchConfig::new([ctas, 1, 1], [256, 1, 1], stream), &mut ua)?;
+                        }
+                        return Ok(());
+                    }
                     let mut pa = a;
                     pa.remote_inbox_base = self.dma_stage_ptr;
                     let mut ua = a;
@@ -699,9 +746,15 @@ impl Tp2Comm {
         } else {
             HostMappedBuffer::alloc_zeroed(ctx0, pkt_bytes)?
         };
-        let dma_stage_bytes = (slot_stride_elems * 2).max(256);
+        let dma_stage_bytes = (slot_stride_elems * 3).max(512);
         let dma0 = DeviceBuffer::alloc(ctx0, dma_stage_bytes)?;
         let dma1 = DeviceBuffer::alloc(ctx1, dma_stage_bytes)?;
+        let rx0 = Arc::new(Stream::new(ctx0, 0)?);
+        let rx1 = Arc::new(Stream::new(ctx1, 0)?);
+        let evs0 = Arc::new(Event::new_disable_timing(ctx0)?);
+        let evs1 = Arc::new(Event::new_disable_timing(ctx1)?);
+        let evd0 = Arc::new(Event::new_disable_timing(ctx0)?);
+        let evd1 = Arc::new(Event::new_disable_timing(ctx1)?);
         let dma_min_elems = default_dma_min_elems();
 
         let ep0 = TpRankEndpoints {
@@ -717,6 +770,10 @@ impl Tp2Comm {
             remote_inbox_host: inbox0.host_ptr() as usize,
             local_inbox_host: inbox1.host_ptr() as usize,
             dma_stage_ptr: dma0.ptr(),
+            dma_stage_bytes,
+            dma_rx_stream: Some(rx0),
+            dma_ev_start: Some(evs0),
+            dma_ev_done: Some(evd0),
             remote_flags: flags0.device_ptr_for(ctx0)?,
             local_flags: flags1.device_ptr_for(ctx0)?,
             remote_pkt_base: pkts0.device_ptr_for(ctx0)?,
@@ -737,6 +794,10 @@ impl Tp2Comm {
             remote_inbox_host: inbox1.host_ptr() as usize,
             local_inbox_host: inbox0.host_ptr() as usize,
             dma_stage_ptr: dma1.ptr(),
+            dma_stage_bytes,
+            dma_rx_stream: Some(rx1),
+            dma_ev_start: Some(evs1),
+            dma_ev_done: Some(evd1),
             remote_flags: flags1.device_ptr_for(ctx1)?,
             local_flags: flags0.device_ptr_for(ctx1)?,
             remote_pkt_base: pkts1.device_ptr_for(ctx1)?,
@@ -805,6 +866,10 @@ impl Tp2Comm {
             remote_inbox_host: 0,
             local_inbox_host: 0,
             dma_stage_ptr: dma0.ptr(),
+            dma_stage_bytes,
+            dma_rx_stream: None,
+            dma_ev_start: None,
+            dma_ev_done: None,
             remote_flags: flags1.ptr(),
             local_flags: flags0.ptr(),
             remote_pkt_base: pkts1.ptr(),
@@ -825,6 +890,10 @@ impl Tp2Comm {
             remote_inbox_host: 0,
             local_inbox_host: 0,
             dma_stage_ptr: dma1.ptr(),
+            dma_stage_bytes,
+            dma_rx_stream: None,
+            dma_ev_start: None,
+            dma_ev_done: None,
             remote_flags: flags0.ptr(),
             local_flags: flags1.ptr(),
             remote_pkt_base: pkts0.ptr(),

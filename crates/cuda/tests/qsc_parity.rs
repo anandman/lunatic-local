@@ -490,8 +490,9 @@ fn qsc_gpu_dp4a_and_imma_match_cpu_gemv_ref_across_all_canonical_families() -> R
                 || (m >= 16
                     && matches!(
                         canon,
-                        Canonical::Nvfp4 | Canonical::Q6K | Canonical::Bf16 | Canonical::F16 | Canonical::F32
-                    ));
+                        Canonical::Nvfp4 | Canonical::Bf16 | Canonical::F16 | Canonical::F32
+                    ))
+                || ((16..32).contains(&m) && canon == Canonical::Q6K);
             for mr in 0..m {
                 let want = if uses_hmma {
                     gemv_ref_f32(canon, sc.codes(e), sc.params(e), rows as u64, k as u64, &x_f32_rows[mr])

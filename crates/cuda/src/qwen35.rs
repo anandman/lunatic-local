@@ -850,7 +850,7 @@ impl Qwen35Cuda {
             w0,
             ctx_len,
             eff_chunk,
-            Some(comm.endpoints[0]),
+            Some(comm.endpoints[0].clone()),
             free0_before,
         )?;
         let r1 = Self::finish_open(
@@ -864,7 +864,7 @@ impl Qwen35Cuda {
             w1,
             ctx_len,
             eff_chunk,
-            Some(comm.endpoints[1]),
+            Some(comm.endpoints[1].clone()),
             free1_before,
         )?;
         Ok((r0, r1, comm))
