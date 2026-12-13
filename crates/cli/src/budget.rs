@@ -196,7 +196,12 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         // Account for VRAM shard-2 PLE at TP=2 (when sharded trunk + half-PLE + KV fits!) and TP=1 on 48+ GiB cards.
         let ple_env = std::env::var("LUNATIC_PLE_MODE").ok();
         let ple_mode = ple_env.as_deref();
-        let ple_vram_bytes = if ple_mode == Some("cpu") || ple_mode == Some("pread") || ple_mode == Some("0") {
+        let force_gpu_ple = matches!(ple_mode, Some("gpu" | "vram" | "1"));
+        let ple_vram_bytes = if ple_mode == Some("cpu")
+            || ple_mode == Some("pread")
+            || ple_mode == Some("0")
+            || (cfg!(target_os = "macos") && !force_gpu_ple)
+        {
             0
         } else {
             model::qwen4::default_ple_path(&g.path)

@@ -111,6 +111,9 @@ kernel void main0(
                     float dq = simd_sum(dot(st, q_m[m])) * scale;
                     if (lane == r) o_m[m] = dq;
                 }
+                if (st_f16) {
+                    st = float4(half4(clamp(st, -65504.0f, 65504.0f)));
+                }
             }
         }
 

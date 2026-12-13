@@ -144,6 +144,15 @@ fn main() -> Result<()> {
                 "\n  ctx {} x {} slot(s) @ TP={} (per-card footprint)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
+            if arch == "qwen4exp" && g.meta.get_u32("qwen4exp.ple.layer").is_some() {
+                if g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight") {
+                    println!("  ple     embedded in {} (zero-copy mmap)", model.display());
+                } else if let Some(ple_p) = model::qwen4::default_ple_path(model) {
+                    println!("  ple     {} (zero-copy mmap)", ple_p.display());
+                } else {
+                    println!("  warning: standalone Qwen4 PLE table not found next to model (place engram/*.gguf_file or ngram/*.gguf_file in ./, ./engram/, or ./ngram/, or pass --ple <path>)");
+                }
+            }
             if b.warn {
                 println!("  warning: over the soft limit; this may still load, but it may not");
             }

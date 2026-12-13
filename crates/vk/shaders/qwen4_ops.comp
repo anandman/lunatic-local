@@ -272,9 +272,9 @@ void main() {
             dot += kn * qn;
         }
         dot = warp_sum(dot);
-        if (lane == 0u) { sm0[warp] = dot; }
+        if (lane == 0u) { sm2[warp] = dot; }
         barrier();
-        float d = (sm0[0] + sm0[1] + sm0[2] + sm0[3] + sm0[4] + sm0[5] + sm0[6] + sm0[7]) * inversesqrt(float(n));
+        float d = (sm2[0] + sm2[1] + sm2[2] + sm2[3] + sm2[4] + sm2[5] + sm2[6] + sm2[7]) * inversesqrt(float(n));
         float sgn = (d > 0.0) ? 1.0 : ((d < 0.0) ? -1.0 : 0.0);
         float gate = 1.0 / (1.0 + exp(-(sgn * sqrt(max(abs(d), 1e-6)))));
 
@@ -286,9 +286,9 @@ void main() {
             ssg += gv * gv;
         }
         ssg = warp_sum(ssg);
-        if (lane == 0u) { sm0[warp] = ssg; }
+        if (lane == 0u) { sm3[warp] = ssg; }
         barrier();
-        float tg = sm0[0] + sm0[1] + sm0[2] + sm0[3] + sm0[4] + sm0[5] + sm0[6] + sm0[7];
+        float tg = sm3[0] + sm3[1] + sm3[2] + sm3[3] + sm3[4] + sm3[5] + sm3[6] + sm3[7];
         float scg = inversesqrt(tg / float(n) + pc.f0);
         for (uint i = t; i < n; i += 256u) {
             b5f.f[base + i] = b4f.f[base + i] * scg * b3f.f[2u * hc_dim + wbase + i];

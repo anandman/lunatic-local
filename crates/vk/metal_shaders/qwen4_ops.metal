@@ -173,30 +173,54 @@ kernel void main0(
             return;
         }
 
-        uint total_x4 = BATCH_M * k4;
-        bool use_sh = (total_x4 <= 512u);
-        if (use_sh) {
-            for (uint i = t; i < total_x4; i += 256u) {
-                sh_x[i] = b1v4[i];
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
         uint row = wg_id.x * 8u + warp;
-        if (row >= pc.a0) return;
-        uint rbase4 = row * k4;
+        bool valid_row = (row < pc.a0);
+        uint rbase4 = valid_row ? (row * k4) : 0u;
         float acc[BATCH_M];
         #pragma unroll
         for (uint m = 0u; m < BATCH_M; ++m) acc[m] = 0.0f;
-        if (use_sh) {
-            for (uint i = lane; i < k4; i += 32u) {
-                float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + i], is_f16);
-                #pragma unroll
-                for (uint m = 0u; m < BATCH_M; ++m) {
-                    acc[m] += dot(wv, sh_x[m * k4 + i]);
+
+        // K-tiled 8 KiB `threadgroup float4 sh_x[512]` cache (`TILE_K4 * BATCH_M <= 512` across ALL M=1..8 and ALL K=256..8192!)
+        // + 128-bit `uint4` weight loads (`2x` memory-level parallelism on all 78 BF16 matrices in Swift-Qwen4 GSQ-RCO!).
+        constexpr uint TILE_K4 = (BATCH_M <= 8u) ? ((512u / BATCH_M) & ~1u) : 0u;
+        if (TILE_K4 >= 64u) {
+            for (uint k0 = 0u; k0 < k4; k0 += TILE_K4) {
+                uint tile_len = min(TILE_K4, k4 - k0);
+                uint total_tile = BATCH_M * tile_len;
+                for (uint idx = t; idx < total_tile; idx += 256u) {
+                    uint m_idx = idx / tile_len;
+                    uint c_idx = idx - m_idx * tile_len;
+                    sh_x[idx] = b1v4[m_idx * k4 + k0 + c_idx];
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (valid_row) {
+                    uint pairs = tile_len >> 1u;
+                    device const uint4* w_u4 = reinterpret_cast<device const uint4*>(b0u2 + rbase4 + k0);
+                    for (uint p = lane; p < pairs; p += 32u) {
+                        uint4 u4 = w_u4[p];
+                        float4 wv0 = unpack_bf16_or_f16_x4(u4.xy, is_f16);
+                        float4 wv1 = unpack_bf16_or_f16_x4(u4.zw, is_f16);
+                        uint c0 = p * 2u;
+                        #pragma unroll
+                        for (uint m = 0u; m < BATCH_M; ++m) {
+                            uint xb = m * tile_len + c0;
+                            acc[m] += dot(wv0, sh_x[xb]) + dot(wv1, sh_x[xb + 1u]);
+                        }
+                    }
+                    if ((tile_len & 1u) != 0u && lane == 0u) {
+                        uint last = tile_len - 1u;
+                        float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + k0 + last], is_f16);
+                        #pragma unroll
+                        for (uint m = 0u; m < BATCH_M; ++m) {
+                            acc[m] += dot(wv, sh_x[m * tile_len + last]);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
+            if (!valid_row) return;
         } else {
+            if (!valid_row) return;
             for (uint i = lane; i < k4; i += 32u) {
                 float4 wv = unpack_bf16_or_f16_x4(b0u2[rbase4 + i], is_f16);
                 #pragma unroll
@@ -216,6 +240,8 @@ kernel void main0(
 
     threadgroup float sm0[8];
     threadgroup float sm1[8];
+    threadgroup float sm2[8];
+    threadgroup float sm3[8];
     threadgroup int   sm_eid[256];
 
     if (op == Q4_OP_HC_NORM_Q) {
@@ -325,9 +351,9 @@ kernel void main0(
             dotv = fma(kn, qn, dotv);
         }
         dotv = simd_sum(dotv);
-        if (lane == 0u) sm0[warp] = dotv;
+        if (lane == 0u) sm2[warp] = dotv;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float d = ((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) * rsqrt(float(n));
+        float d = ((sm2[0]+sm2[1]) + (sm2[2]+sm2[3]) + (sm2[4]+sm2[5]) + (sm2[6]+sm2[7])) * rsqrt(float(n));
         float sgn = (d > 0.0f) ? 1.0f : ((d < 0.0f) ? -1.0f : 0.0f);
         float gate = 1.0f / (1.0f + exp(-(sgn * sqrt(max(fabs(d), 1e-6f)))));
 
@@ -339,9 +365,9 @@ kernel void main0(
             ssg = fma(gv, gv, ssg);
         }
         ssg = simd_sum(ssg);
-        if (lane == 0u) sm0[warp] = ssg;
+        if (lane == 0u) sm3[warp] = ssg;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float tg = (sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7]);
+        float tg = (sm3[0]+sm3[1]) + (sm3[2]+sm3[3]) + (sm3[4]+sm3[5]) + (sm3[6]+sm3[7]);
         float scg = rsqrt(tg / float(n) + pc.f0);
         for (uint i = t; i < n; i += 256u) {
             b5f[base + i] = b4f[base + i] * scg * b3f[2u * hc_dim + wbase + i];

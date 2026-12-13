@@ -48,6 +48,7 @@ Always run `info` before `serve` on an unfamiliar machine or context size to con
 ./lunatic-local info /path/to/model.gguf --ctx 8192 --slots 1
 ```
 - If `total` approaches or exceeds `GPU heap` (or unified memory working set on macOS), lower `--ctx` (e.g. `--ctx 4096`), reduce `--slots`, use a smaller quantization (`IQ4_XS` / `Q4_K_M` / `UD-IQ3_XXS`), or shard across 2 CUDA GPUs (`--tp 2 --devices 0,1`).
+- **Qwen4 / Swift-Qwen4 Standalone Engram & N-Gram PLE Tables (`qwen4exp`):** `Swift-Qwen4-35B-A3B` (`GSQ-RCO`, `ukisai`, `IsValorum`, `bartowski`) ships `per_layer_token_embd.weight` outside the trunk shards as a standalone `engram/*.{gguf,gguf_file}` or `ngram/*.{gguf,gguf_file}`. `lunatic-local` auto-discovers it from `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (preferring compact `IQ4_NL`/`Q5_1`/`Q8_0` over 41 GiB `BF16` and paging via zero-copy `mmap` with `0 GiB` GPU VRAM on macOS), or you can pass `--ple /path/to/engram.gguf_file` explicitly. External `*mtp*.gguf` heads (e.g. `Strata_mtp-*.gguf`) and `dflash-Qwen4-*.gguf` drafters in `./` or `./MTP/` are also auto-discovered.
 
 ### Step 3: Start the Server & Poll Readiness (`GET /v1/models`)
 Pick an explicit loopback port, redirect logs to a file, and poll `GET /v1/models` until HTTP 200 (note: the very first run on a new `.gguf` builds `<model>.qsc`, which takes a few seconds for 4B models and 20–60s for 27B–35B models):

@@ -391,21 +391,39 @@ kernel void main0(
         uint piv = sm_piv_u16;
         uint obase = tok_m * pc.top_blk;
 
-        for (uint b = t; b < n_pool; b += 256u) {
-            uint h16 = uint(as_type<ushort>(half(max(b0f[sbase + b], 0.0f)))) & 0x7FFFu;
-            if (h16 > piv) {
-                uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-                if (idx < pc.top_blk) b1u[obase + idx] = b;
-            }
-        }
+        threadgroup uint sm_wcnt[8];
+        threadgroup uint sm_woff[8];
+        threadgroup uint sm_wr_tot;
+        if (t == 0u) sm_wr_tot = 0u;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (atomic_load_explicit(&sm_wr, memory_order_relaxed) < pc.top_blk) {
-            for (uint b = t; b < n_pool; b += 256u) {
-                uint h16 = uint(as_type<ushort>(half(max(b0f[sbase + b], 0.0f)))) & 0x7FFFu;
-                if (h16 == piv) {
-                    uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-                    if (idx < pc.top_blk) b1u[obase + idx] = b;
+
+        // Deterministic ascending warp-prefix emission (pass 0: h16 > piv; pass 1: h16 == piv, lowest block index wins ties!).
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            if (sm_wr_tot >= pc.top_blk) break;
+            for (uint b_base = 0u; b_base < n_pool; b_base += 256u) {
+                if (sm_wr_tot >= pc.top_blk) break;
+                uint b = b_base + t;
+                uint keep = 0u;
+                if (b < n_pool) {
+                    uint h16 = uint(as_type<ushort>(half(max(b0f[sbase + b], 0.0f)))) & 0x7FFFu;
+                    keep = uint((pass == 0u) ? (h16 > piv) : (h16 == piv));
                 }
+                uint in_sg = simd_prefix_exclusive_sum(keep);
+                uint sg_tot = simd_sum(keep);
+                if (lane == 0u) sm_wcnt[warp] = sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (t == 0u) {
+                    uint run = sm_wr_tot;
+                    for (uint w = 0u; w < 8u; ++w) {
+                        sm_woff[w] = run;
+                        run += sm_wcnt[w];
+                    }
+                    sm_wr_tot = run;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint dst = sm_woff[warp] + in_sg;
+                if (keep != 0u && dst < pc.top_blk) b1u[obase + dst] = b;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
         return;

@@ -274,29 +274,29 @@ inline void load_w32(
         sh_a[dst + 2u] = half2(float2(float(c1.x), float(c1.y)) * d);
         sh_a[dst + 3u] = half2(float2(float(c1.z), float(c1.w)) * d);
 #elif SPEC_1 == 6u
-        // FMT == 6 (IQ3_S): 64B codes + 46B params per 256-elem block; grid in tab[3976..4488].
-        uint pb = (total_row * n_blk256 + b256) * 46u;
-        float d = pr_h16_moe(params, pb);
-        uint sc_b = pr8_moe(params, pb + 42u + (ib >> 1u));
+        // FMT == 6 (IQ3_S): 64B codes + 46B params/block; grid cached in sh_p[0..511] (zero extra SRAM!).
+        device const uchar* pb8 = reinterpret_cast<device const uchar*>(params) + (total_row * n_blk256 + b256) * 46u;
+        float d = float(*reinterpret_cast<device const half*>(pb8));
+        uint sc_b = uint(pb8[42u + (ib >> 1u)]);
         float db = d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
-        uint qhb = pr8_moe(params, pb + 2u + ib);
+        uint qhb = uint(pb8[2u + ib]);
         uint cb = (total_row * n_blk256 + b256) * 64u;
         uint cw = codes[(cb + ib * 8u + j4 * 2u) >> 2u];
         uint b_pair = ((j4 & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
         uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * j4)) & 0x100u);
         uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * j4)) & 0x100u);
-        uint signs = pr8_moe(params, pb + 10u + ib * 4u + j4);
-        uint g1 = tab[3976u + i1];
-        uint g2 = tab[3976u + i2];
+        uint signs = uint(pb8[10u + ib * 4u + j4]);
+        uchar4 g1 = as_type<uchar4>(tab[3976u + i1]);
+        uchar4 g2 = as_type<uchar4>(tab[3976u + i2]);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1 & 0xFFu) * (((signs & 1u) != 0u) ? -db : db),
-                               float((g1 >> 8u) & 0xFFu) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float((g1 >> 16u) & 0xFFu) * (((signs & 4u) != 0u) ? -db : db),
-                               float((g1 >> 24u) & 0xFFu) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2 & 0xFFu) * (((signs & 16u) != 0u) ? -db : db),
-                               float((g2 >> 8u) & 0xFFu) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float((g2 >> 16u) & 0xFFu) * (((signs & 64u) != 0u) ? -db : db),
-                               float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db));
+        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
+                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
+        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
+                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
+        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
+                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
+        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
+                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
 #elif SPEC_1 == 7u
         // FMT == 7 (Q3_K): 96B codes (hmask[32] + qs[64]) + 14B params (scales[12] + d[2]) per 256-elem block.
         uint pb = (total_row * n_blk256 + b256) * 14u;
@@ -342,58 +342,65 @@ inline void load_w32(
         sh_a[dst + 2u] = half2(fma(float2(float(w1 & 3u),         float((w1 >>  8u) & 3u)), dl, -ml));
         sh_a[dst + 3u] = half2(fma(float2(float((w1 >> 16u) & 3u), float((w1 >> 24u) & 3u)), dl, -ml));
 #elif SPEC_1 == 9u
-        // FMT == 9 (IQ3_XXS): 96B codes + 2B params per 256-elem block.
+        // FMT == 9 (IQ3_XXS): 96B codes + 2B params/block; grid in sh_p[0..255], ksigns in sh_p[256..383]!
         uint blk_idx = total_row * n_blk256 + b256;
-        uint cb = blk_idx * 96u, pb = blk_idx * 2u;
+        uint cb = blk_idx * 96u;
         uint aux = codes[(cb + 64u + 4u * ib) >> 2u];
-        float db = pr_h16_moe(params, pb) * (0.5f + float(aux >> 28u)) * 0.5f;
+        float d = float(*reinterpret_cast<device const half*>(reinterpret_cast<device const uchar*>(params) + blk_idx * 2u));
+        float db = d * (0.5f + float(aux >> 28u)) * 0.5f;
         uint bp = (codes[((cb + 8u * ib) >> 2u) + (j4 >> 1u)] >> (16u * (j4 & 1u))) & 0xFFFFu;
         uint signs = tab[8u + ((aux >> (7u * j4)) & 127u)];
-        uint g1 = tab[3720u + (bp & 0xFFu)], g2 = tab[3720u + (bp >> 8u)];
+        uchar4 g1 = as_type<uchar4>(tab[3720u + (bp & 0xFFu)]), g2 = as_type<uchar4>(tab[3720u + (bp >> 8u)]);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1 & 0xFFu) * (((signs & 1u) != 0u) ? -db : db),
-                               float((g1 >> 8u) & 0xFFu) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float((g1 >> 16u) & 0xFFu) * (((signs & 4u) != 0u) ? -db : db),
-                               float((g1 >> 24u) & 0xFFu) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2 & 0xFFu) * (((signs & 16u) != 0u) ? -db : db),
-                               float((g2 >> 8u) & 0xFFu) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float((g2 >> 16u) & 0xFFu) * (((signs & 64u) != 0u) ? -db : db),
-                               float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db));
+        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
+                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
+        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
+                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
+        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
+                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
+        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
+                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
 #elif SPEC_1 == 10u || SPEC_1 == 11u || SPEC_1 == 12u
-        // FMT == 10 (IQ2_S), 11 (IQ2_XS), 12 (IQ2_XXS)
+        // FMT == 10 (IQ2_S), 11 (IQ2_XS: GL in sh_p[0..511]), 12 (IQ2_XXS: GL+GH in sh_p[0..511])
         constexpr uint PB = (FMT == 10u) ? 18u : ((FMT == 11u) ? 10u : 2u);
-        constexpr uint GL = (FMT == 10u) ? 1672u : ((FMT == 11u) ? 648u : 136u);
-        constexpr uint GH = (FMT == 10u) ? 2696u : ((FMT == 11u) ? 1160u : 392u);
         uint blk_idx = total_row * n_blk256 + b256;
-        uint cb = blk_idx * 64u, pb = blk_idx * PB;
-        float d = pr_h16_moe(params, pb), db;
-        uint gidx, signs;
+        uint cb = blk_idx * 64u;
+        device const uchar* pb8 = reinterpret_cast<device const uchar*>(params) + blk_idx * PB;
+        float d = float(*reinterpret_cast<device const half*>(pb8)), db;
+        uint g1_u, g2_u, signs;
         if (FMT == 10u) {
-            uint scb = pr8_moe(params, pb + 10u + ib), qh = pr8_moe(params, pb + 2u + ib);
+            uint scb = uint(pb8[10u + ib]), qh = uint(pb8[2u + ib]);
             db = d * (0.5f + float((j4 < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25f;
-            gidx  = ((codes[(cb + 4u * ib) >> 2u] >> (8u * j4)) & 0xFFu) | ((qh << (8u - 2u * j4)) & 0x300u);
+            uint gidx = ((codes[(cb + 4u * ib) >> 2u] >> (8u * j4)) & 0xFFu) | ((qh << (8u - 2u * j4)) & 0x300u);
             signs = (codes[(cb + 32u + 4u * ib) >> 2u] >> (8u * j4)) & 0xFFu;
+            g1_u = tab[1672u + gidx];
+            g2_u = tab[2696u + gidx];
         } else if (FMT == 11u) {
-            uint scb = pr8_moe(params, pb + 2u + ib);
+            uint scb = uint(pb8[2u + ib]);
             db = d * (0.5f + float((j4 < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25f;
             uint qv = (codes[((cb + 8u * ib) >> 2u) + (j4 >> 1u)] >> (16u * (j4 & 1u))) & 0xFFFFu;
-            gidx  = qv & 511u;
+            uint gidx = qv & 511u;
             signs = tab[8u + (qv >> 9u)];
+            g1_u = tab[648u + gidx];
+            g2_u = tab[1160u + gidx];
         } else {
             uint2 u2 = *reinterpret_cast<device const uint2*>(codes + ((cb + 8u * ib) >> 2u));
             db = d * (0.5f + float(u2.y >> 28u)) * 0.25f;
-            gidx  = (u2.x >> (8u * j4)) & 0xFFu;
+            uint gidx = (u2.x >> (8u * j4)) & 0xFFu;
             signs = tab[8u + ((u2.y >> (7u * j4)) & 127u)];
+            g1_u = tab[136u + gidx];
+            g2_u = tab[392u + gidx];
         }
-        uint g1 = tab[GL + gidx], g2 = tab[GH + gidx], dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1 & 0xFFu) * (((signs & 1u) != 0u) ? -db : db),
-                               float((g1 >> 8u) & 0xFFu) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float((g1 >> 16u) & 0xFFu) * (((signs & 4u) != 0u) ? -db : db),
-                               float((g1 >> 24u) & 0xFFu) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2 & 0xFFu) * (((signs & 16u) != 0u) ? -db : db),
-                               float((g2 >> 8u) & 0xFFu) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float((g2 >> 16u) & 0xFFu) * (((signs & 64u) != 0u) ? -db : db),
-                               float((g2 >> 24u) & 0xFFu) * (((signs & 128u) != 0u) ? -db : db));
+        uchar4 g1 = as_type<uchar4>(g1_u), g2 = as_type<uchar4>(g2_u);
+        uint dst = dst_row + j4 * 4u;
+        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
+                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
+        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
+                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
+        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
+                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
+        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
+                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
 #elif SPEC_1 == 13u || SPEC_1 == 14u
         // FMT == 13 (IQ1_S), 14 (IQ1_M)
         constexpr uint PB = (FMT == 13u) ? 18u : 24u;

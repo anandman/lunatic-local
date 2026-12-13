@@ -176,6 +176,11 @@ struct LmtlDevice {
     std::mutex mu;
 };
 
+// Process-wide GPU submission & residency teardown mutex across multiple `LmtlDevice` instances
+// sharing the singleton `MTLCreateSystemDefaultDevice()` (e.g. parallel `cargo test` threads).
+// Zero overhead in single-engine `serve` / `run` / `bench` (uncontended user-space atomic CAS).
+static std::mutex g_mtl_gpu_mu;
+
 static void register_residency_alloc(LmtlDevice* dev, id<MTLAllocation> alloc) {
     if (!alloc) return;
     if (macos_at_least(15)) {
@@ -499,6 +504,7 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
 extern "C" void lmtl_device_destroy(LmtlDevice* dev) {
     if (!dev) return;
     @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         if (macos_at_least(15)) {
             if (dev->residency_set && dev->residency_requested) {
                 [dev->residency_set endResidency];
@@ -524,6 +530,12 @@ extern "C" LmtlBuf* lmtl_buf_alloc(LmtlDevice* dev, uint64_t size, char* err_out
         if (!mb) {
             set_err(err_out, err_cap, "MTLDevice newBufferWithLength returned nil (out of wired GPU memory)");
             return nullptr;
+        }
+        // Metal's MTLDevice sub-allocator recycles small freed heap slabs without zeroing them;
+        // zero small control/table/frame buffers (<= 1 MiB) once at alloc time so recycled slabs
+        // never leak stale flags or NaN bits into unwritten tail words.
+        if (alloc_sz <= (1ull << 20) && mb.contents) {
+            std::memset(mb.contents, 0, (size_t)alloc_sz);
         }
         {
             std::lock_guard<std::mutex> lk(dev->mu);
@@ -1150,6 +1162,7 @@ extern "C" int lmtl_run_ops(
         std::vector<uint8_t> push_bytes;
         build_recorded_steps(dev, ops, n_ops, iters, steps, refs, push_bytes);
 
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         uint64_t push_gpu_base = 0;
         if (dev->use_metal4 && !push_bytes.empty()) {
@@ -1294,6 +1307,7 @@ extern "C" int lmtl_submit_recorded(
     size_t err_cap
 ) {
     @autoreleasepool {
+        std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
         std::lock_guard<std::mutex> lk(dev->mu);
         if (rec->icb && rec->n_icb_cmds > 0) {
             flush_residency_locked(dev);

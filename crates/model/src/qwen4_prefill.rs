@@ -101,6 +101,7 @@ pub(crate) struct Qwen4Prefill {
     // Shared config params for dynamic push building
     ctx: u32,
     n_cap: usize,
+    chunk_override: Option<usize>,
     big0_bytes: usize,
     n_head: u32,
     n_kv: u32,
@@ -190,10 +191,15 @@ impl Qwen4Prefill {
         let big0_bytes = big0_elems * 4;
         let i_big0 = alloc_f32(&mut bufs, gpu, big0_elems)?;
         let i_big1 = alloc_f32(&mut bufs, gpu, n_cap * conv_dim.max(hc_dim))?;
-        let i_big2 = alloc_f32(&mut bufs, gpu, n_cap * hc_dim)?;
-        let i_med0 = alloc_bytes(&mut bufs, gpu, (n_cap * k_exp * n_ff * 2).max(n_cap * (nh * hd).max(val_dim) * 2) as u64)?;
+        let i_big2 = alloc_f32(&mut bufs, gpu, n_cap * hc_dim.max((k_exp * n_ff).div_ceil(2)))?;
+        let i_med0 = alloc_bytes(
+            &mut bufs,
+            gpu,
+            (n_cap * k_exp * n_ff * 2)
+                .max(n_cap * (nh * hd).max(val_dim).max(cfg.ple_emb_dim() as usize) * 2) as u64,
+        )?;
         let i_attn_out = alloc_f32(&mut bufs, gpu, n_cap * e)?;
-        let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
+        let i_k_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(2 * n_ff_sh))?;
         let i_v_in = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
         let i_sh_mid_f16 = alloc_bytes(&mut bufs, gpu, (n_cap * n_ff_sh * 2) as u64)?;
         let i_ba = alloc_f32(&mut bufs, gpu, n_cap * 2 * nv)?;
@@ -561,8 +567,14 @@ impl Qwen4Prefill {
 
             // Router + Shared-Expert Gate/Up in parallel (all read pf_cur_f16!)
             add_mm(&mut trunk_steps, &mut pipes, &blk.w_router, &bufs[i_pf_cur_f16], &bufs[i_router], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, true)?;
-            add_mm(&mut trunk_steps, &mut pipes, &blk.w_sh_gate, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
-            add_mm(&mut trunk_steps, &mut pipes, &blk.w_sh_up, &bufs[i_pf_cur_f16], &bufs[i_v_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+            let swiglu_a2 = if let Some(ref w_gu) = blk.w_sh_gate_up {
+                add_mm(&mut trunk_steps, &mut pipes, w_gu, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 1, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                2u32
+            } else {
+                add_mm(&mut trunk_steps, &mut pipes, &blk.w_sh_gate, &bufs[i_pf_cur_f16], &bufs[i_k_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                add_mm(&mut trunk_steps, &mut pipes, &blk.w_sh_up, &bufs[i_pf_cur_f16], &bufs[i_v_in], true, 0, 64, 64, 64, 128, 1, false, 1, 1, dummy, dummy, false)?;
+                0u32
+            };
 
             // Router Top-8 Softmax + Shared-Expert SwiGLU->F16 in parallel
             let p_top = push_pipe(
@@ -582,7 +594,7 @@ impl Qwen4Prefill {
             );
             trunk_steps.push(PfStep::Op {
                 pi: p_shsw,
-                push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_sh as u32, 0, 0, 0, 0, 0.0, 0.0),
+                push: q4_op_push(PF_OP_SWIGLU_F16, n_ff_sh as u32, 0, swiglu_a2, 0, 0, 0.0, 0.0),
                 gx: ((n_ff_sh / 2) as u32).div_ceil(256),
                 gy_is_n: true,
                 bar: false,
@@ -721,6 +733,7 @@ impl Qwen4Prefill {
             i_pf_frame,
             ctx,
             n_cap,
+            chunk_override: None,
             big0_bytes,
             n_head: nh as u32,
             n_kv: nkv as u32,
@@ -742,7 +755,14 @@ impl Qwen4Prefill {
         &self.bufs[idx]
     }
 
+    pub(crate) fn set_chunk_override(&mut self, cap: Option<usize>) {
+        self.chunk_override = cap.map(|v| v.max(8));
+    }
+
     pub(crate) fn chunk_cap(&self) -> usize {
+        if let Some(ov) = self.chunk_override {
+            return ov.min(self.n_cap);
+        }
         if let Some(ov) = std::env::var("QWEN4_PF_CHUNK")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())

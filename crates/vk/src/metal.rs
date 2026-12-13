@@ -152,17 +152,25 @@ pub struct CoopMatCaps {
     pub i8_k: u32,
 }
 
-struct DevHandle(*mut LmtlDevice);
+type PipeCacheKey = (u64, usize, Vec<(u32, u32)>);
+
+struct DevHandle {
+    raw: *mut LmtlDevice,
+    pipe_cache: Mutex<HashMap<PipeCacheKey, usize>>,
+    region_cache: Mutex<Vec<std::sync::Weak<ImportedRegion>>>,
+}
 unsafe impl Send for DevHandle {}
 unsafe impl Sync for DevHandle {}
 
 impl Drop for DevHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { lmtl_device_destroy(self.0) };
+        if !self.raw.is_null() {
+            unsafe { lmtl_device_destroy(self.raw) };
         }
     }
 }
+
+static SHARED_METAL_DEV: Mutex<Option<(bool, std::sync::Weak<DevHandle>)>> = Mutex::new(None);
 
 /// Cached whole-file zero-copy mmap parent buffer so thousands of `.qsc` tensors
 /// share ONE `newBufferWithBytesNoCopy` kernel wiring entry via `lmtl_buf_subview`.
@@ -178,12 +186,10 @@ unsafe impl Sync for ImportedRegion {}
 impl Drop for ImportedRegion {
     fn drop(&mut self) {
         if !self.raw_buf.is_null() {
-            unsafe { lmtl_buf_destroy(self.dev.0, self.raw_buf) };
+            unsafe { lmtl_buf_destroy(self.dev.raw, self.raw_buf) };
         }
     }
 }
-
-type PipeCacheKey = (u64, usize, Vec<(u32, u32)>);
 
 pub struct Gpu {
     dev: Arc<DevHandle>,
@@ -199,8 +205,6 @@ pub struct Gpu {
     pub coopmat: CoopMatCaps,
     pub coopmat_modes: Vec<String>,
     pub allocated: AtomicU64,
-    pipe_cache: Mutex<HashMap<PipeCacheKey, usize>>,
-    region_cache: Mutex<Vec<Arc<ImportedRegion>>>,
 }
 
 unsafe impl Send for Gpu {}
@@ -228,7 +232,7 @@ unsafe impl Sync for RecordedCmd {}
 impl Drop for RecordedCmd {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { lmtl_recorded_destroy(self.dev.0, self.raw) };
+            unsafe { lmtl_recorded_destroy(self.dev.raw, self.raw) };
         }
     }
 }
@@ -249,7 +253,7 @@ unsafe impl Sync for Buf {}
 impl Drop for Buf {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            unsafe { lmtl_buf_destroy(self.dev.0, self.raw) };
+            unsafe { lmtl_buf_destroy(self.dev.raw, self.raw) };
         }
     }
 }
@@ -317,14 +321,64 @@ fn parse_lmtl(blob: &[u8]) -> Result<ParsedLmtl<'_>> {
 
 impl Gpu {
     pub fn new() -> Result<Self> {
-        let mut err = [0 as c_char; 1024];
-        let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
-        if raw_dev.is_null() {
-            bail!("Metal device init failed: {}", err_from_buf(&err));
+        if std::env::var("LUNATIC_FORCE_NO_GPU")
+            .ok()
+            .is_some_and(|s| !s.is_empty() && s != "0")
+        {
+            bail!("Metal device init failed: LUNATIC_FORCE_NO_GPU active");
         }
+        let want_m4 = std::env::var("LUNATIC_METAL4").ok().as_deref() != Some("0");
+        let dev = {
+            let mut guard = SHARED_METAL_DEV.lock().unwrap();
+            if let Some((cached_m4, ref weak)) = *guard {
+                if cached_m4 == want_m4 {
+                    if let Some(existing) = weak.upgrade() {
+                        existing
+                    } else {
+                        let mut err = [0 as c_char; 1024];
+                        let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
+                        if raw_dev.is_null() {
+                            bail!("Metal device init failed: {}", err_from_buf(&err));
+                        }
+                        let created = Arc::new(DevHandle {
+                            raw: raw_dev,
+                            pipe_cache: Mutex::new(HashMap::new()),
+                            region_cache: Mutex::new(Vec::new()),
+                        });
+                        *guard = Some((want_m4, Arc::downgrade(&created)));
+                        created
+                    }
+                } else {
+                    let mut err = [0 as c_char; 1024];
+                    let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
+                    if raw_dev.is_null() {
+                        bail!("Metal device init failed: {}", err_from_buf(&err));
+                    }
+                    let created = Arc::new(DevHandle {
+                        raw: raw_dev,
+                        pipe_cache: Mutex::new(HashMap::new()),
+                        region_cache: Mutex::new(Vec::new()),
+                    });
+                    *guard = Some((want_m4, Arc::downgrade(&created)));
+                    created
+                }
+            } else {
+                let mut err = [0 as c_char; 1024];
+                let raw_dev = unsafe { lmtl_device_create(err.as_mut_ptr(), err.len()) };
+                if raw_dev.is_null() {
+                    bail!("Metal device init failed: {}", err_from_buf(&err));
+                }
+                let created = Arc::new(DevHandle {
+                    raw: raw_dev,
+                    pipe_cache: Mutex::new(HashMap::new()),
+                    region_cache: Mutex::new(Vec::new()),
+                });
+                *guard = Some((want_m4, Arc::downgrade(&created)));
+                created
+            }
+        };
         let mut info: LmtlDeviceInfo = unsafe { std::mem::zeroed() };
-        unsafe { lmtl_device_get_info(raw_dev, &mut info) };
-        let dev = Arc::new(DevHandle(raw_dev));
+        unsafe { lmtl_device_get_info(dev.raw, &mut info) };
 
         let mut coopmat_modes = Vec::new();
         if info.apple_family >= 7 {
@@ -371,8 +425,6 @@ impl Gpu {
             coopmat,
             coopmat_modes,
             allocated: AtomicU64::new(0),
-            pipe_cache: Mutex::new(HashMap::new()),
-            region_cache: Mutex::new(Vec::new()),
         })
     }
 
@@ -437,7 +489,7 @@ impl Gpu {
     pub fn alloc(&self, size: u64) -> Result<Buf> {
         self.allocated.fetch_add(size, Ordering::Relaxed);
         let mut err = [0 as c_char; 512];
-        let raw = unsafe { lmtl_buf_alloc(self.dev.0, size, err.as_mut_ptr(), err.len()) };
+        let raw = unsafe { lmtl_buf_alloc(self.dev.raw, size, err.as_mut_ptr(), err.len()) };
         if raw.is_null() {
             bail!("Metal alloc({size} B) failed: {}", err_from_buf(&err));
         }
@@ -458,7 +510,7 @@ impl Gpu {
     pub fn import(&self, ptr: *const u8, len: u64) -> Result<Buf> {
         let mut err = [0 as c_char; 512];
         let raw = unsafe {
-            lmtl_buf_import(self.dev.0, ptr as *mut c_void, len, err.as_mut_ptr(), err.len())
+            lmtl_buf_import(self.dev.raw, ptr as *mut c_void, len, err.as_mut_ptr(), err.len())
         };
         if raw.is_null() {
             bail!("Metal zero-copy import failed: {}", err_from_buf(&err));
@@ -530,14 +582,19 @@ impl Gpu {
         let rel_off = sub_off - win_off;
 
         let region = {
-            let mut cache = self.region_cache.lock().unwrap();
-            if let Some(existing) = cache.iter().find(|r| r.base == base && r.aligned_len == aligned_len) {
-                Arc::clone(existing)
+            let mut cache = self.dev.region_cache.lock().unwrap();
+            cache.retain(|w| w.strong_count() > 0);
+            if let Some(existing) = cache
+                .iter()
+                .filter_map(|w| w.upgrade())
+                .find(|r| r.base == base && r.aligned_len == aligned_len)
+            {
+                existing
             } else {
                 let mut err = [0 as c_char; 512];
                 let raw_parent = unsafe {
                     lmtl_buf_import(
-                        self.dev.0,
+                        self.dev.raw,
                         base as *mut c_void,
                         aligned_len,
                         err.as_mut_ptr(),
@@ -553,7 +610,7 @@ impl Gpu {
                     raw_buf: raw_parent,
                     dev: Arc::clone(&self.dev),
                 });
-                cache.push(Arc::clone(&reg));
+                cache.push(Arc::downgrade(&reg));
                 reg
             }
         };
@@ -588,7 +645,7 @@ impl Gpu {
         }
         unsafe {
             lmtl_buf_note_hotness(
-                self.dev.0,
+                self.dev.raw,
                 ptrs.as_ptr(),
                 deltas.as_ptr(),
                 ptrs.len() as u32,
@@ -644,7 +701,7 @@ impl Gpu {
         let parsed = parse_lmtl(spv)?;
         let key: PipeCacheKey = (fnv64(parsed.msl_src), parsed.msl_src.len(), spec.to_vec());
         let raw_pipe = {
-            let mut cache = self.pipe_cache.lock().unwrap();
+            let mut cache = self.dev.pipe_cache.lock().unwrap();
             if let Some(&p_addr) = cache.get(&key) {
                 p_addr as *mut LmtlPipeline
             } else {
@@ -654,7 +711,7 @@ impl Gpu {
                 let mut err = [0 as c_char; 2048];
                 let compiled = unsafe {
                     lmtl_pipeline_create(
-                        self.dev.0,
+                        self.dev.raw,
                         parsed.msl_src.as_ptr() as *const c_char,
                         parsed.msl_src.len(),
                         entry.as_ptr(),
@@ -824,7 +881,7 @@ impl Gpu {
         let mut err = [0 as c_char; 1024];
         let rc = unsafe {
             lmtl_run_ops(
-                self.dev.0,
+                self.dev.raw,
                 ops.as_ptr(),
                 ops.len(),
                 iters,
@@ -843,7 +900,7 @@ impl Gpu {
         let ops: Vec<LmtlOp> = items.iter().map(|it| Self::item_to_op(it, true)).collect();
         let mut err = [0 as c_char; 1024];
         let raw = unsafe {
-            lmtl_record_ops(self.dev.0, ops.as_ptr(), ops.len(), err.as_mut_ptr(), err.len())
+            lmtl_record_ops(self.dev.raw, ops.as_ptr(), ops.len(), err.as_mut_ptr(), err.len())
         };
         if raw.is_null() {
             bail!("Metal record_items failed: {}", err_from_buf(&err));
@@ -858,7 +915,7 @@ impl Gpu {
         let mut secs = 0.0f64;
         let mut err = [0 as c_char; 1024];
         let rc = unsafe {
-            lmtl_submit_recorded(self.dev.0, rec.raw, &mut secs, err.as_mut_ptr(), err.len())
+            lmtl_submit_recorded(self.dev.raw, rec.raw, &mut secs, err.as_mut_ptr(), err.len())
         };
         if rc != 0 {
             bail!("Metal submit_recorded failed: {}", err_from_buf(&err));

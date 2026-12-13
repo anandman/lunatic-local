@@ -570,6 +570,7 @@ dependencies = [
  "image",
  "kernels",
  "libc",
+ "memmap2",
  "quant",
  "serde",
  "serde_json",

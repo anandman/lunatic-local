@@ -223,18 +223,21 @@ kernel void main0(
                 sh_th[col_j * SCH + col_j]   = 1.0h;
                 for (uint i = 0u; i < col_j; ++i) sh_th[i * SCH + col_j] = 0.0h;
             }
-            for (uint i = col_j + 1u; i < clen; ++i) {
-                float s = 0.0f;
-                for (uint r = col_j + sub8; r < i; r += 8u) {
-                    s = fma(sh_af[i * C_PAD + r], sh_af[col_j * C_PAD + r], s);
-                }
-                s += simd_shuffle_xor(s, 4u);
-                s += simd_shuffle_xor(s, 2u);
-                s += simd_shuffle_xor(s, 1u);
-                if (sub8 == 0u) {
-                    float tv = -s;
-                    sh_af[col_j * C_PAD + i] = tv;
-                    sh_th[i * SCH + col_j]   = half(tv);
+            for (uint step = 1u; step < clen; ++step) {
+                uint i = col_j + step;
+                if (i < clen) {
+                    float s = 0.0f;
+                    for (uint r = col_j + sub8; r < i; r += 8u) {
+                        s = fma(sh_af[i * C_PAD + r], sh_af[col_j * C_PAD + r], s);
+                    }
+                    s += simd_shuffle_xor(s, 4u);
+                    s += simd_shuffle_xor(s, 2u);
+                    s += simd_shuffle_xor(s, 1u);
+                    if (sub8 == 0u) {
+                        float tv = -s;
+                        sh_af[col_j * C_PAD + i] = tv;
+                        sh_th[i * SCH + col_j]   = half(tv);
+                    }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }

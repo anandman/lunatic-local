@@ -511,7 +511,7 @@ impl Engine {
             {
                 let _ = (draft_path, n_draft, ctx, chunk, bf16, kv_bf16, _kv_fp8_compat, tp_size, devices_spec);
                 bail!(
-                    "{} is a HuggingFace safetensors directory; rebuild with `--features cuda` to run on NVIDIA GPUs",
+                    "{} is a HuggingFace safetensors directory; pass a .gguf model file on Apple Silicon Metal 4 / Vulkan, or rebuild with `--features cuda` to run on NVIDIA GPUs",
                     model.display()
                 );
             }
@@ -1273,15 +1273,23 @@ impl Engine {
                             }
                         }
                         ModelGraph::Qwen4(q4, nd) => {
-                            let greedy = sample.map(|(sc_cfg, _)| sc_cfg.temp <= 0.0).unwrap_or(true);
-                            let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false)
-                                || !shadow_views.is_empty();
-                            let use_mtp_only = q4.dflash2.is_none()
-                                && !has_pred_or_shadow
-                                && greedy
-                                && q4.has_mtp
-                                && *nd > 0;
-                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp_only)?;
+                            let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                            let eff_views: &[Vec<u32>] = if shadow_views.is_empty()
+                                && model::suffix::suffix_enabled()
+                                && ids.len() >= 32
+                            {
+                                if let Ok(txt) = self.tok.decode(ids) {
+                                    auto_views = model::suffix::build_shadow_texts(&txt)
+                                        .into_iter()
+                                        .filter_map(|s| self.tok.encode(&s).ok())
+                                        .collect();
+                                }
+                                &auto_views
+                            } else {
+                                shadow_views
+                            };
+                            let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
+                            let prefix = q4.restore_prefix_or_reset(gpu, ids, use_mtp)?;
                             cached = prefix;
                             let suffix = &ids[prefix..];
                             let _ = q4.generate_stream_spec(
@@ -1292,7 +1300,7 @@ impl Engine {
                                 *nd,
                                 sample,
                                 prediction_tokens,
-                                shadow_views,
+                                eff_views,
                                 &mut s,
                             )?;
                         }

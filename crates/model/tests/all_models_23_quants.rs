@@ -414,7 +414,7 @@ fn qwen35_moe_all_23_quants_decode_and_prefill_parity() -> Result<()> {
     let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
 
     let mut eng = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, 128, 1, false)?;
-    let prompt = [3u32, 9, 17, 5, 11, 23];
+    let prompt = [3u32, 9, 17, 5, 11, 23, 7, 13, 19, 2];
     let (l_pf, _) = eng.eval_logits(&gpu, &prompt)?;
     eng.reset_state(&gpu)?;
     let mut l_seq = Vec::new();

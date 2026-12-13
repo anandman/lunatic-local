@@ -988,6 +988,7 @@ kernel void main0(
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     uint sub_col = lane >> 2u;

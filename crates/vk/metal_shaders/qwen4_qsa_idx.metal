@@ -47,10 +47,11 @@ kernel void main0(
     uint pos0 = fr[0];
 
 #if SPEC_0 == 2u
-    // OP 2: 4-Query SLM Hash Union (18.0 KiB threadgroup SRAM < 32 KiB!)
-    threadgroup atomic_uint ht_key[4096];   // 16,384 B
-    threadgroup atomic_uint ht_mask4[512];  //  2,048 B (8 x 4-bit masks per u32!)
-    threadgroup atomic_uint sm_wr;
+    // OP 2: Zero-Atomic 4-Query Bitonic Sort-Merge Union (8.1 KiB threadgroup SRAM < 32 KiB, 100% deterministic!)
+    threadgroup uint sh_u[2048]; // 8,192 B
+    threadgroup uint sm_wcnt[8];
+    threadgroup uint sm_woff[8];
+    threadgroup uint sm_wr_tot;
 
     uint g = tgid.x;
     uint N = pc.q_cnt;
@@ -58,51 +59,77 @@ kernel void main0(
     if (q0 >= N) { return; }
     uint q_len = min(4u, N - q0);
 
-    for (uint i = tid; i < 4096u; i += 256u) {
-        atomic_store_explicit(&ht_key[i], 0xFFFFFFFFu, memory_order_relaxed);
+    uint total_in = q_len * pc.top_blk;
+    for (uint idx = tid; idx < 2048u; idx += 256u) {
+        uint val = 0xFFFFFFFFu;
+        if (idx < total_in) {
+            uint r = idx / pc.top_blk;
+            uint k = idx - r * pc.top_blk;
+            uint blk = sel[(q0 + r) * pc.top_blk + k];
+            if (blk != 0xFFFFFFFFu) {
+                val = (blk << 4u) | (1u << r);
+            }
+        }
+        sh_u[idx] = val;
     }
-    for (uint i = tid; i < 512u; i += 256u) {
-        atomic_store_explicit(&ht_mask4[i], 0u, memory_order_relaxed);
-    }
-    if (tid == 0u) { atomic_store_explicit(&sm_wr, 0u, memory_order_relaxed); }
+    if (tid == 0u) { sm_wr_tot = 0u; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint total_in = q_len * pc.top_blk;
-    for (uint idx = tid; idx < total_in; idx += 256u) {
-        uint r = idx / pc.top_blk;
-        uint k = idx - r * pc.top_blk;
-        uint blk = sel[(q0 + r) * pc.top_blk + k];
-        if (blk == 0xFFFFFFFFu) { continue; }
-        uint slot = (blk * 2654435761u) >> 20u;
-        uint bit = 1u << r;
-        for (uint probe = 0u; probe < 4096u; ++probe) {
-            uint expected = 0xFFFFFFFFu;
-            bool won = atomic_compare_exchange_weak_explicit(
-                &ht_key[slot], &expected, blk, memory_order_relaxed, memory_order_relaxed
-            );
-            if (won || expected == blk) {
-                uint m_word = slot >> 3u;
-                uint m_sh   = (slot & 7u) * 4u;
-                atomic_fetch_or_explicit(&ht_mask4[m_word], bit << m_sh, memory_order_relaxed);
-                break;
+    for (uint k_sz = 2u; k_sz <= 2048u; k_sz <<= 1u) {
+        for (uint j_st = k_sz >> 1u; j_st > 0u; j_st >>= 1u) {
+            for (uint pair_id = tid; pair_id < 1024u; pair_id += 256u) {
+                uint i_lo = ((pair_id / j_st) * (2u * j_st)) + (pair_id & (j_st - 1u));
+                uint i_hi = i_lo ^ j_st;
+                bool asc_dir = ((i_lo & k_sz) == 0u);
+                uint a = sh_u[i_lo];
+                uint b = sh_u[i_hi];
+                if ((a > b) == asc_dir) {
+                    sh_u[i_lo] = b;
+                    sh_u[i_hi] = a;
+                }
             }
-            slot = (slot + 1u) & 4095u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint obase = g * UNION_STRIDE;
-    for (uint i = tid; i < 4096u; i += 256u) {
-        uint key = atomic_load_explicit(&ht_key[i], memory_order_relaxed);
-        if (key != 0xFFFFFFFFu) {
-            uint mask4 = (atomic_load_explicit(&ht_mask4[i >> 3u], memory_order_relaxed) >> ((i & 7u) * 4u)) & 0xFu;
-            uint dst = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-            sc[obase + 1u + dst] = (key << 4u) | mask4;
+    for (uint base = 0u; base < 2048u; base += 256u) {
+        uint i = base + tid;
+        uint v = sh_u[i];
+        uint blk = v >> 4u;
+        bool is_head = (v != 0xFFFFFFFFu) && (i == 0u || sh_u[i - 1u] == 0xFFFFFFFFu || (sh_u[i - 1u] >> 4u) != blk);
+        uint mask4 = 0u;
+        if (is_head) {
+            mask4 = v & 0xFu;
+            for (uint d = 1u; d < 4u; ++d) {
+                if ((i + d) < 2048u && sh_u[i + d] != 0xFFFFFFFFu && (sh_u[i + d] >> 4u) == blk) {
+                    mask4 |= (sh_u[i + d] & 0xFu);
+                } else {
+                    break;
+                }
+            }
         }
+        uint keep = uint(is_head);
+        uint in_sg = simd_prefix_exclusive_sum(keep);
+        uint sg_tot = simd_sum(keep);
+        if (lane == 0u) { sm_wcnt[sg] = sg_tot; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint run = sm_wr_tot;
+            for (uint w = 0u; w < 8u; ++w) {
+                sm_woff[w] = run;
+                run += sm_wcnt[w];
+            }
+            sm_wr_tot = run;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_head) {
+            sc[obase + 1u + sm_woff[sg] + in_sg] = (blk << 4u) | mask4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
-        sc[obase] = atomic_load_explicit(&sm_wr, memory_order_relaxed);
+        sc[obase] = sm_wr_tot;
     }
     return;
 
@@ -306,50 +333,48 @@ kernel void main0(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint piv = sm_piv_u16;
 
-    for (uint p = tid; p < n_pairs; p += 256u) {
-        uint w = sc[sc_base + p];
-        uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
-        uint hi = ((w & 0x80000000u) != 0u) ? 0u : (w >> 16u);
-        if (lo > piv) {
-            uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-            if (idx < pc.top_blk) { sel[obase + idx] = p * 2u; }
-        }
-        if (hi > piv) {
-            uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-            if (idx < pc.top_blk) { sel[obase + idx] = p * 2u + 1u; }
-        }
-    }
-    if (has_odd && tid == 0u) {
-        uint w = sc[sc_base + n_pairs];
-        uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
-        if (lo > piv) {
-            uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-            if (idx < pc.top_blk) { sel[obase + idx] = n_pairs * 2u; }
-        }
-    }
+    threadgroup uint sm_wcnt[8];
+    threadgroup uint sm_woff[8];
+    threadgroup uint sm_wr_tot;
+    if (tid == 0u) { sm_wr_tot = 0u; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (atomic_load_explicit(&sm_wr, memory_order_relaxed) < pc.top_blk) {
-        for (uint p = tid; p < n_pairs; p += 256u) {
-            uint w = sc[sc_base + p];
-            uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
-            uint hi = ((w & 0x80000000u) != 0u) ? 0u : (w >> 16u);
-            if (lo == piv) {
-                uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-                if (idx < pc.top_blk) { sel[obase + idx] = p * 2u; }
+    // Deterministic ascending warp-prefix emission (pass 0: score > piv; pass 1: score == piv, lowest block index wins ties!).
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        if (sm_wr_tot >= pc.top_blk) { break; }
+        for (uint p_base = 0u; p_base <= n_pairs; p_base += 256u) {
+            if (sm_wr_tot >= pc.top_blk) { break; }
+            uint p = p_base + tid;
+            uint c0 = 0u, c1 = 0u;
+            if (p < n_pairs) {
+                uint w = sc[sc_base + p];
+                uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
+                uint hi = ((w & 0x80000000u) != 0u) ? 0u : (w >> 16u);
+                c0 = uint((pass == 0u) ? (lo > piv) : (lo == piv));
+                c1 = uint((pass == 0u) ? (hi > piv) : (hi == piv));
+            } else if (has_odd && p == n_pairs) {
+                uint w = sc[sc_base + n_pairs];
+                uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
+                c0 = uint((pass == 0u) ? (lo > piv) : (lo == piv));
             }
-            if (hi == piv) {
-                uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-                if (idx < pc.top_blk) { sel[obase + idx] = p * 2u + 1u; }
+            uint cnt_t = c0 + c1;
+            uint in_sg = simd_prefix_exclusive_sum(cnt_t);
+            uint sg_tot = simd_sum(cnt_t);
+            if (lane == 0u) { sm_wcnt[sg] = sg_tot; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                uint run = sm_wr_tot;
+                for (uint w = 0u; w < 8u; ++w) {
+                    sm_woff[w] = run;
+                    run += sm_wcnt[w];
+                }
+                sm_wr_tot = run;
             }
-        }
-        if (has_odd && tid == 0u) {
-            uint w = sc[sc_base + n_pairs];
-            uint lo = ((w & 0x8000u) != 0u) ? 0u : (w & 0xFFFFu);
-            if (lo == piv) {
-                uint idx = atomic_fetch_add_explicit(&sm_wr, 1u, memory_order_relaxed);
-                if (idx < pc.top_blk) { sel[obase + idx] = n_pairs * 2u; }
-            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint dst0 = sm_woff[sg] + in_sg;
+            if (c0 != 0u && dst0 < pc.top_blk) { sel[obase + dst0] = p * 2u; }
+            if (c1 != 0u && (dst0 + c0) < pc.top_blk) { sel[obase + dst0 + c0] = p * 2u + 1u; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 #endif

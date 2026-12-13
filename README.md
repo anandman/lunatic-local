@@ -727,14 +727,30 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
 | **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
 
-### Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B`) Apple Silicon Metal 4 & UMA Architecture
+### Qwen4 & Swift-Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B` & `Swift-Qwen4-35B-A3B-GSQ-RCO`) Apple Silicon Metal 4 & UMA Architecture
 
+```bash
+# Apple Silicon Metal 4 (M1–M5): Swift-Qwen4-35B-A3B-GSQ-RCO 2-shard trunk + standalone engram/ngram .gguf_file
+# Auto-discovers ./engram/* or ./ngram/* PLE tables (ranking compact IQ4_NL/Q5_1/Q8_0 ahead of 41 GiB BF16 via zero-copy mmap, 0 MB wired GPU RAM!),
+# inline blk.40 or external *mtp*.gguf (e.g. Strata_mtp-*.gguf), and sibling mmproj-Qwen4-*.gguf vision projector:
+./target/release/lunatic-local info models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --ctx 32768
+./target/release/lunatic-local serve models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --reasoning-effort xhigh --port 8080 --ctx 32768
+
+# Optional explicit --ple override when storing standalone engram/ngram tables outside ./engram/ or ./ngram/:
+./target/release/lunatic-local serve models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --ple models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf_file --reasoning-effort high --port 8080 --ctx 65536
+```
+
+- **Full-Speed `Swift-Qwen4-35B-A3B` (`GSQ-RCO` / `VAL-APEX` / `bartowski`) Metal 4 Kernels & Zero-Copy `mmap` PLE:**
+  - **Standalone `engram/` & `ngram/` Auto-Discovery + Zero-Copy `mmap` `PleTable`:** Automatically discovers standalone `*{engram,ngram,ple}*.{gguf,gguf_file}` tables in `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (or `--ple <path>`), ranking UMA-friendly quants (`IQ4_NL`/`IQ4_XS` > `Q5_1`/`Q5_0`/`Q4_K` > `Q6_K`/`Q8_0` > `BF16`) and serving cold n-gram lookups via `MADV_RANDOM` zero-copy `mmap` + direct-mapped pre-dequantized `f32` hot-row cache + multi-core parallel prefill dequantization (`0` syscalls, `0` background threads, `0 MB` wired GPU memory).
+  - **16-Lane/Block `IQ3_S`/`IQ3_XXS`/`IQ2_S/XS/XXS`/`IQ1_S/M` MoE + K-Tiled 128-Bit `BF16` GEMVs + Fused Shared Experts:** Eliminates 8-lane SIMD under-utilization on `K = 512` `w_down_exps` via 16-lane/block `sh_af` (`SB_STRIDE = 17`) + `sh_grid` threadgroup SRAM codebook caching in `gemv_id_misc.metal`, caches `K = 256..8192` activations in 8 KiB `sh_x[512]` SRAM with 128-bit `uint4` loads across all 78 `BF16` dense projections in `qwen4_ops.metal`, streams `M = 2..8` misc-quant dense verify matrices in a single pass (`i_dense_dedup`), and merges `ffn_gate_shexp + ffn_up_shexp` (`[1024, 2048]`) to save 41 dispatches/step.
+  - **Unified `blk.40` `MTP + ShadowBurstDrafter + T > 0` Speculative Engine & Bit-Exact Deterministic Sparse QSA:** Routes `k = 1` `blk.40` MTP (inline or external `*mtp*.gguf` / `Strata_mtp-*.gguf`) through `cmd_m2` (`5.162 ms` vs `4.204 ms` `M = 1` = `1.23×` verify cost on 4L full-width 35B on 10-core Apple M4!) while dynamically switching round-by-round to `M ∈ {4, 8}` `ShadowBurstDrafter` / OpenAI `"prediction"` bursts (`366.7 tok/s` vs `226.4 tok/s` plain on 4L M4) and exact `T > 0` Leviathan/Chen rejection sampling (`T = 0.6, top_p = 0.95`), alongside zero-atomic warp-prefix radix top-k + 2048-element bitonic-sorted 4-query union in `qwen4_qsa_idx.metal` (`3,410.3 tok/s` `pp512` and `3,193.3 tok/s` `pp2304` Sparse-QSA on 4L M4).
 - **Native Block-8 `DFlash 2` Speculative Engine (`Qwen4DFlash2Gpu`, auto-discovered from sibling or `MTP/dflash-Qwen4-*.gguf` or `--draft`):**
   Captures target `attn_hc` taps (`l ∈ [20, 24, 28, 32, 36]`) directly in `F16` during prefill and verify, runs all 5 dynamic-depthwise-conv + sliding-window GQA draft layers in a single pre-recorded Metal 4 command buffer against a `49,152`-row dynamic UMA `lm_head` shortlist (`5×` less draft LM-head traffic), and selects the optimal 8-token joint chain via `< 15 µs` host-resident predecessor/successor Markov codebooks (`0 MB` wired GPU memory; also skips loading 1-token MTP to save `~1 GiB` UMA).
 - **Single-Slot FP16 `ReplaySSM` + Shape-Routed `M ∈ {1, 2, 4, 8}` Verify + `BurstEdit` & `T > 0` Rejection Sampling:**
-  Halves 30-layer GDN recurrent state storage (`60 -> 30 MiB/slot`, finite-clamped FP16 storage with FP32 register math, `cos = 0.999933–0.999973`) and replaces the 9-slot speculative state ring with zero-write read-only verify + `< 0.3 ms` in-place `ReplaySSM` commit (**`-382 MiB` UMA RAM** across live + 3 `PrefixSlot`s, including `100 µs` `DFlash 2` KV-ring prefix snapshots), combined with `ShadowBurstDrafter` / OpenAI `"prediction"` and exact `accept_or_resample_f32` sampling.
+  Halves 30-layer GDN recurrent state storage (`60 -> 30 MiB/slot`, finite-clamped FP16 storage with FP32 register math and bit-exact per-token FP16 state rounding across `M = 1..8`, `cos = 0.999933–0.999973`) and replaces the 9-slot speculative state ring with zero-write read-only verify + `< 0.3 ms` in-place `ReplaySSM` commit (**`-382 MiB` UMA RAM** across live + 3 `PrefixSlot`s, including `100 µs` `DFlash 2` KV-ring prefix snapshots), combined with `ShadowBurstDrafter` / OpenAI `"prediction"` and exact `accept_or_resample_f32` sampling.
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
-  Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk NVMe `pread` prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
+  Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
 
 ## Development & Testing
 
