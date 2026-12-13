@@ -26,26 +26,26 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 ## 2. Start the Local HTTP Server (`TP=1` or `TP=2` PCIe)
 
-### Single RTX 3090 (`--tp 1` — `HostPread` PLE, 137.2 tok/s MTP, `19.75 GiB` @ 4K / `21.17 GiB` @ 128K)
+### Single RTX 3090 (`--tp 1` — `HostPread` PLE, `256.6 tok/s` MTP / `176.9 tok/s` plain, `20.33–21.41 GiB` @ 128K)
 
 ```bash
-# Standard 32K serving (auto Q8_0 KV past 8K -> 19.6 GiB VRAM)
+# Standard 32K serving (auto Q8_0 KV past 8K)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 1 --devices 0 --port 8080 --ctx 32768 --n-draft 2
 
-# Full 128K Sparse-QSA serving on 1x RTX 3090 (21.17 GiB VRAM!)
+# Full 128K Sparse-QSA serving on 1x RTX 3090 (21.41 GiB VRAM!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 1 --devices 0 --port 8080 --ctx 131072
 ```
 
-### Dual RTX 3090 PCIe Tensor Parallelism (`--tp 2` — Auto `VramSharded` 20.5B PLE, 154.4 tok/s MTP, `15.96–16.75 GiB / card`)
+### Dual RTX 3090 PCIe Tensor Parallelism (`--tp 2` — Auto `VramSharded` 20.5B PLE, `335.5 tok/s` MTP / `211.8 tok/s` plain, `16.26–16.83 GiB / card`)
 
 ```bash
 # Automatic co-quadrant PCIe pair + automatic VramSharded 20.5B PLE (zero NVMe I/O!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 2 --port 8080 --ctx 32768 --n-draft 2
 
-# 128K Sparse-QSA serving across 2x RTX 3090 with 100% VRAM-resident PLE (16.75 GiB / card!)
+# 128K Sparse-QSA serving across 2x RTX 3090 with 100% VRAM-resident PLE (16.83 GiB / card!)
 ./lunatic-local serve ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --tp 2 --port 8080 --ctx 131072
 
@@ -56,7 +56,25 @@ HF_HUB_ENABLE_HF_TRANSFER=1 hf download unsloth/Qwen4-35B-A3B-GGUF \
 
 ---
 
-## 3. Inspect Per-Card VRAM Budget & Run Offline Benchmarks
+## 3. Running `Swift-Qwen4-35B-A3B` (`GSQ-RCO IQ3_S` + `--ple`) on 1× & 2× RTX 3090
+
+Pair any `Swift-Qwen4-35B-A3B` GGUF (`GSQ-RCO-IQ3_S`, etc.) with a standalone Engram PLE shard via `--ple` (or `LUNATIC_PLE_PATH`), or serve a Hugging Face safetensors directory directly on `1×` GPU:
+
+```bash
+# 1x RTX 3090 (5,312 t/s pp2048, 201.7 t/s plain / 276.8 t/s MTP, 4,582 t/s 125K prefill, 16.50-17.47 GiB)
+./lunatic-local serve ./models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --ple ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --reasoning-effort xhigh --tp 1 --devices 0 --port 8080 --ctx 131072 --n-draft 2
+
+# 2x RTX 3090 PCIe (6,492 t/s pp2048, 247.3 t/s plain / 314-339 t/s MTP, 5,864 t/s 125K prefill, 14.28-14.79 GiB/card)
+./lunatic-local serve ./models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+  --ple ./models/Qwen4-35B-A3B-UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --reasoning-effort xhigh --tp 2 --devices 0,1 --port 8080 --ctx 131072 --n-draft 2
+```
+
+---
+
+## 4. Inspect Per-Card VRAM Budget & Run Offline Benchmarks
 
 ```bash
 # Per-card VRAM budget at 32K and 128K (TP=1 HostPread vs TP=2 VramSharded PLE)

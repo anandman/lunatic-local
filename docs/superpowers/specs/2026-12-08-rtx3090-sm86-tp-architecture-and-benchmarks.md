@@ -1,7 +1,7 @@
 # RTX 3090 (`sm_86`) `TP=1` & PCIe `TP=2` Native CUDA Architecture, Optimization Waves, and Verified Benchmarks
 
-**Date:** 2026-12-08  
-**Branch:** `feat/rtx3090-cuda-tp`  
+**Date:** 2026-12-08 *(updated 2026-12-13 with PR #18–#20 Wave 4 Qwen4 & Swift-Qwen4 results; see [`2026-12-13-rtx3090-qwen4-swift-wave4-architecture-and-benchmarks.md`](2026-12-13-rtx3090-qwen4-swift-wave4-architecture-and-benchmarks.md))*  
+**Branch:** `main` (`f117003`)  
 **Hardware:** AMD EPYC 7262 (8C/16T, 125 GiB RAM) + NVIDIA GeForce RTX 3090 (`sm_86`, Ampere GA102, 24 GiB GDDR6X @ 936 GB/s, PCIe Gen4 `NODE`/`PHB` without NVLink, P2P BAR disabled → `HostMappedPush`), Driver `620.70.10`, CUDA `13.5`  
 **Baseline Competitor:** Clean upstream `llama.cpp` `0a59041` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`, cuBLAS + FlashAttention-2; `-sm row` crashes on all 4 models with `CUDA0 does not support split buffers`, so `2×` compares against `-sm layer`).
 
@@ -22,8 +22,10 @@
 |---|---:|---:|---:|---:|---|---|
 | **Inkling-2-Mini** `1×` (HF / GGUF) | `2,059.6` / `2,031.7` | `2,726.5` / `2,705.8` (`pp4096`) | `92.54` / `90.12` | **`246.62`** / **`231.40`** | `2,506` / `2,234` / `112.63` | **WIN** (`+22%` `pp4096`, `2.05–2.19×` dec) |
 | **Inkling-2-Mini** `2×` (HF / GGUF) | **`2,443.8`** / **`2,450.8`** | **`3,347.3`** / **`3,376.2`** (`pp4096`) | **`107.19`** / **`105.23`** | **`287.39`** / **`280.46`** | `543` / `522` / `27.98` | **CLEAN SWEEP** (`4.5×`–`6.5×` pf, `10.3×` dec) |
-| **Qwen4-35B-A3B** `1×` (`HostPread`) | **`4,368.4`** | **`4,246.9`** (`pp2048`) | **`154.93`** | **`180.8–191.5`** (`nd=2`) | `3,041` / `3,515` / `131.35` | **CLEAN SWEEP** (`+43.6%` / `+20.8%` / `+46%`) |
-| **Qwen4-35B-A3B** `2×` (`VramSharded`) | **`5,139.4`** | **`5,864.2`** (`pp2048`) | **`177.04`** | **`221.6–224.8`** (`nd=2`) | `3,921` / `4,913` / `131.54` | **CLEAN SWEEP** (`+31.1%` / `+19.4%` / `+71%`) |
+| **Qwen4-35B-A3B** `1×` (`UD-IQ4_XS`, `HostPread`) | **`4,919.3`** | **`4,713.7`** (`pp2048`) | **`176.9`** | **`256.6`** (`nd=2`, `24/24`) | `3,041` / `3,515` / `131.35` | **CLEAN SWEEP** (`+61.8%` / `+34.1%` / `+95.3%`) |
+| **Swift-Qwen4-35B-A3B** `1×` (`GSQ-RCO IQ3_S`, `--ple`) | **`4,563.2`** | **`5,312.2`** (`pp2048`) | **`201.7`** | **`276.8`** (`nd=2`) | — | **`>5,300 t/s` `pp2048`, `>200 t/s` plain, `4,582 t/s` `125K`** |
+| **Qwen4-35B-A3B** `2×` (`UD-IQ4_XS`, `VramSharded`) | **`5,713.2`** | **`6,675.7`** (`pp2048`) | **`211.8`** | **`335.5`** (`nd=2`, `24/24`) | `3,921` / `4,913` / `131.54` | **CLEAN SWEEP** (`+45.7%` / `+35.9%` / `2.55×`, **`6,007 t/s` `125K`**) |
+| **Swift-Qwen4-35B-A3B** `2×` (`GSQ-RCO IQ3_S`, `VramSharded`) | **`5,474.3`** | **`6,492.1`** (`pp2048`) | **`247.3`** | **`314.2–338.9`** (`nd=2`) | — | **`6,492 t/s` `pp2048`, `5,864 t/s` `125K` (`21.3s`), `39.2 ms` TTFT** |
 | **Flint v1.1** `1×` (`NVFP4`) | **`5,120.1`** | **`5,459.1`** (`pp4096`) | **`227.83`** | — | `4,836` / `4,597` / `156.32` | **CLEAN SWEEP** (`+5.9%` / `+18.8%` / `+45.7%`) |
 | **Flint v1.1** `2×` (`NVFP4`) | **`5,810.6`** | **`7,638.5`** (`pp4096`) | **`239.36`** | — | `4,738` / `6,229` / `155.79` | **CLEAN SWEEP** (`+22.6%` / `+22.6%` / `+53.7%`) |
 | **Qwen3.5-27B** `1×` (`IQ4_XS`) | **`1,914.2–1,927.5`** | `1,868.0` (`pp2048`) | **`52.93`** | — | `1,910` / `1,887` / `51.22` | **WIN `pp512` & DECODE** (`+3.3%` dec; `pp2048` within `1.0%`) |
