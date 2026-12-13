@@ -2138,10 +2138,135 @@ LF_DEV void qsc_unpack64_s8(
         *(uint4*)(dst64 + 16) = __ldg((const uint4*)(cp + 16));
         *(uint4*)(dst64 + 32) = __ldg((const uint4*)(cp + 32));
         *(uint4*)(dst64 + 48) = __ldg((const uint4*)(cp + 48));
+    } else if constexpr (FMT == QSC_FMT_IQ3S) {
+        int blk = b64 >> 2;
+        int ib0 = (b64 & 3) * 2;
+        const uint8_t* pp = rp + (int64_t)blk * 46;
+        const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib0;
+        float dt = qsc_f16_ua(pp) * tsc;
+        uint8_t scb = __ldg(pp + 42 + (ib0 >> 1));
+        dl0 = dt * (float)(1 + 2 * (scb & 0xF));
+        dl1 = dt * (float)(1 + 2 * (scb >> 4));
+        uint16_t qh16 = qsc_u16_ua(pp + 2 + ib0);
+        uint4 idx16 = __ldg((const uint4*)bc);
+        uint32_t sn0 = (uint32_t)qsc_u16_ua(pp + 10 + 4 * ib0) | ((uint32_t)qsc_u16_ua(pp + 12 + 4 * ib0) << 16);
+        uint32_t sn1 = (uint32_t)qsc_u16_ua(pp + 14 + 4 * ib0) | ((uint32_t)qsc_u16_ua(pp + 16 + 4 * ib0) << 16);
+        uint32_t qhb0 = qh16 & 0xFFu, qhb1 = qh16 >> 8;
+        *(uint4*)(dst64 + 0) = make_uint4(
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.x & 0xFFu)         | ((qhb0 << 8) & 0x100u)]), sn0),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.x >> 8) & 0xFFu)  | ((qhb0 << 7) & 0x100u)]), sn0 >> 4),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.x >> 16) & 0xFFu) | ((qhb0 << 6) & 0x100u)]), sn0 >> 8),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.x >> 24)           | ((qhb0 << 5) & 0x100u)]), sn0 >> 12)
+        );
+        *(uint4*)(dst64 + 16) = make_uint4(
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.y & 0xFFu)         | ((qhb0 << 4) & 0x100u)]), sn0 >> 16),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.y >> 8) & 0xFFu)  | ((qhb0 << 3) & 0x100u)]), sn0 >> 20),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.y >> 16) & 0xFFu) | ((qhb0 << 2) & 0x100u)]), sn0 >> 24),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.y >> 24)           | ((qhb0 << 1) & 0x100u)]), sn0 >> 28)
+        );
+        *(uint4*)(dst64 + 32) = make_uint4(
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.z & 0xFFu)         | ((qhb1 << 8) & 0x100u)]), sn1),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.z >> 8) & 0xFFu)  | ((qhb1 << 7) & 0x100u)]), sn1 >> 4),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.z >> 16) & 0xFFu) | ((qhb1 << 6) & 0x100u)]), sn1 >> 8),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.z >> 24)           | ((qhb1 << 5) & 0x100u)]), sn1 >> 12)
+        );
+        *(uint4*)(dst64 + 48) = make_uint4(
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.w & 0xFFu)         | ((qhb1 << 4) & 0x100u)]), sn1 >> 16),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.w >> 8) & 0xFFu)  | ((qhb1 << 3) & 0x100u)]), sn1 >> 20),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[((idx16.w >> 16) & 0xFFu) | ((qhb1 << 2) & 0x100u)]), sn1 >> 24),
+            qsc_apply_signs4_nz(__ldg(&QSC_IQ3S_GRID[(idx16.w >> 24)           | ((qhb1 << 1) & 0x100u)]), sn1 >> 28)
+        );
     } else {
         qsc_unpack32_s8<FMT>(rc, rp, b64 * 2 + 0, tsc, dst64 + 0, dl0, ml0);
         qsc_unpack32_s8<FMT>(rc, rp, b64 * 2 + 1, tsc, dst64 + 32, dl1, ml1);
     }
+}
+
+LF_DEV void lf_cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+#if LF_ARCH >= 800
+    uint32_t sa = lf_smem_u32(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gmem_src) : "memory");
+#else
+    *(uint4*)smem_dst = __ldg((const uint4*)gmem_src);
+#endif
+}
+
+// Wave 4E: SMEM-grid `IQ3_S` 64-weight unpack (`s_grid[512]` in SMEM, 2 KB, `STACK:0`, `L2::256B` on `ql`)!
+LF_DEV void qsc_unpack64_s8_iq3s_smem(
+    const uint8_t* rc, const uint8_t* rp, int b64, float tsc,
+    const uint32_t* s_grid, int8_t* dst64, float& dl0, float& dl1
+) {
+    int blk = b64 >> 2;
+    int ib0 = (b64 & 3) * 2;
+    const uint8_t* pp = rp + (int64_t)blk * 46;
+    const uint8_t* bc = rc + (int64_t)blk * 64 + 8 * ib0;
+    float dt = qsc_f16_ua(pp) * tsc;
+    uint8_t scb = __ldg(pp + 42 + (ib0 >> 1));
+    dl0 = dt * (float)(1 + 2 * (scb & 0xF));
+    dl1 = dt * (float)(1 + 2 * (scb >> 4));
+    uint16_t qh16 = qsc_u16_ua(pp + 2 + ib0);
+    uint4 idx16 = __ldg((const uint4*)bc);
+    uint32_t sn0 = (uint32_t)qsc_u16_ua(pp + 10 + 4 * ib0) | ((uint32_t)qsc_u16_ua(pp + 12 + 4 * ib0) << 16);
+    uint32_t sn1 = (uint32_t)qsc_u16_ua(pp + 14 + 4 * ib0) | ((uint32_t)qsc_u16_ua(pp + 16 + 4 * ib0) << 16);
+    uint32_t qhb0 = qh16 & 0xFFu, qhb1 = qh16 >> 8;
+    *(uint4*)(dst64 + 0) = make_uint4(
+        qsc_apply_signs4_nz(s_grid[(idx16.x & 0xFFu)         | ((qhb0 << 8) & 0x100u)], sn0),
+        qsc_apply_signs4_nz(s_grid[((idx16.x >> 8) & 0xFFu)  | ((qhb0 << 7) & 0x100u)], sn0 >> 4),
+        qsc_apply_signs4_nz(s_grid[((idx16.x >> 16) & 0xFFu) | ((qhb0 << 6) & 0x100u)], sn0 >> 8),
+        qsc_apply_signs4_nz(s_grid[(idx16.x >> 24)           | ((qhb0 << 5) & 0x100u)], sn0 >> 12)
+    );
+    *(uint4*)(dst64 + 16) = make_uint4(
+        qsc_apply_signs4_nz(s_grid[(idx16.y & 0xFFu)         | ((qhb0 << 4) & 0x100u)], sn0 >> 16),
+        qsc_apply_signs4_nz(s_grid[((idx16.y >> 8) & 0xFFu)  | ((qhb0 << 3) & 0x100u)], sn0 >> 20),
+        qsc_apply_signs4_nz(s_grid[((idx16.y >> 16) & 0xFFu) | ((qhb0 << 2) & 0x100u)], sn0 >> 24),
+        qsc_apply_signs4_nz(s_grid[(idx16.y >> 24)           | ((qhb0 << 1) & 0x100u)], sn0 >> 28)
+    );
+    *(uint4*)(dst64 + 32) = make_uint4(
+        qsc_apply_signs4_nz(s_grid[(idx16.z & 0xFFu)         | ((qhb1 << 8) & 0x100u)], sn1),
+        qsc_apply_signs4_nz(s_grid[((idx16.z >> 8) & 0xFFu)  | ((qhb1 << 7) & 0x100u)], sn1 >> 4),
+        qsc_apply_signs4_nz(s_grid[((idx16.z >> 16) & 0xFFu) | ((qhb1 << 6) & 0x100u)], sn1 >> 8),
+        qsc_apply_signs4_nz(s_grid[(idx16.z >> 24)           | ((qhb1 << 5) & 0x100u)], sn1 >> 12)
+    );
+    *(uint4*)(dst64 + 48) = make_uint4(
+        qsc_apply_signs4_nz(s_grid[(idx16.w & 0xFFu)         | ((qhb1 << 4) & 0x100u)], sn1 >> 16),
+        qsc_apply_signs4_nz(s_grid[((idx16.w >> 8) & 0xFFu)  | ((qhb1 << 3) & 0x100u)], sn1 >> 20),
+        qsc_apply_signs4_nz(s_grid[((idx16.w >> 16) & 0xFFu) | ((qhb1 << 2) & 0x100u)], sn1 >> 24),
+        qsc_apply_signs4_nz(s_grid[(idx16.w >> 24)           | ((qhb1 << 1) & 0x100u)], sn1 >> 28)
+    );
+}
+
+// Wave 4E: SMEM-grid `IQ3_XXS` 64-weight unpack (`s_grid[256]` in SMEM, 1 KB; `cpb = 96, ppb = 2`)!
+LF_DEV void qsc_unpack64_s8_iq3xxs_smem(
+    const uint8_t* rc, const uint8_t* rp, int b64, float tsc,
+    const uint32_t* s_grid, int8_t* dst64, float& dl0, float& dl1
+) {
+    int blk = b64 >> 2;
+    int ib0 = (b64 & 3) * 2;
+    const uint8_t* bc = rc + (int64_t)blk * 96;
+    float d = qsc_f16_ua(rp + (int64_t)blk * 2) * tsc;
+    uint4 idx16 = __ldg((const uint4*)(bc + 8 * ib0));
+    uint2 aux2 = __ldg((const uint2*)(bc + 64 + 4 * ib0));
+    auto dec32 = [&](uint32_t g0, uint32_t g1, uint32_t aux32, int8_t* dst, float& dl) {
+        dl = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+        uint8_t s0 = __ldg(&QSC_KSIGNS_IQ2XS[aux32 & 127u]);
+        uint8_t s1 = __ldg(&QSC_KSIGNS_IQ2XS[(aux32 >> 7) & 127u]);
+        uint8_t s2 = __ldg(&QSC_KSIGNS_IQ2XS[(aux32 >> 14) & 127u]);
+        uint8_t s3 = __ldg(&QSC_KSIGNS_IQ2XS[(aux32 >> 21) & 127u]);
+        *(uint4*)(dst + 0) = make_uint4(
+            qsc_apply_signs4(s_grid[g0 & 0xFFu], s0),
+            qsc_apply_signs4(s_grid[(g0 >> 8) & 0xFFu], s0 >> 4),
+            qsc_apply_signs4(s_grid[(g0 >> 16) & 0xFFu], s1),
+            qsc_apply_signs4(s_grid[g0 >> 24], s1 >> 4)
+        );
+        *(uint4*)(dst + 16) = make_uint4(
+            qsc_apply_signs4(s_grid[g1 & 0xFFu], s2),
+            qsc_apply_signs4(s_grid[(g1 >> 8) & 0xFFu], s2 >> 4),
+            qsc_apply_signs4(s_grid[(g1 >> 16) & 0xFFu], s3),
+            qsc_apply_signs4(s_grid[g1 >> 24], s3 >> 4)
+        );
+    };
+    dec32(idx16.x, idx16.y, aux2.x, dst64 + 0, dl0);
+    dec32(idx16.z, idx16.w, aux2.y, dst64 + 32, dl1);
 }
 
 // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` `BK=128` Dense Prefill GEMM (`BN=128, BM=128, BK=128`, `256` threads):
@@ -2381,6 +2506,230 @@ extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq3s_128x12
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq3xxs_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ3XXS>(a); }
 extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_iq4nl_128x128(const __grid_constant__ QscLinearArgs a) { qsc_gemm_imma32_128x128_impl<QSC_FMT_IQ4NL>(a); }
 
+// Wave 4E: FULL-RATE `284 TOPS` `IMMA.16816.S32.S8` (`SUB16`, `BK=64`) Dense Prefill GEMM for `Q6_K` (`128x128`, `256` threads):
+// Replaces quarter-rate `71 TFLOPS` `qsc_gemm_hmma_bf16_q6k_128x128` (`24 KiB` smem -> `2+ CTAs/SM`, `0x4B400000` magic seed)!
+extern "C" __global__ __launch_bounds__(256, 2) void qsc_gemm_imma32_q6k_128x128(const __grid_constant__ QscLinearArgs a) {
+    int m_cta = (int)blockIdx.x * 128;
+    int n_cta = (int)blockIdx.y * 128;
+    if (n_cta >= a.n || m_cta >= a.m || a.k <= 0) return;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int wn = wid & 3;   // 0..3 -> 32 N-rows/warp (`2` x 16)
+    int wm = wid >> 2;  // 0..1 -> 64 M-rows/warp (`8` x 8)
+
+    float tsc = a.tensor_sc ? __ldg(a.tensor_sc) : 1.f;
+    int n_blocks = a.k >> 8;
+    int n_b64 = a.k >> 6;
+    int n_sub16 = a.k >> 4;
+    int base_mode = a.mode & 0xFF;
+    int split_k = max(1, (a.mode >> 8) & 0xFF);
+    int sk = (int)blockIdx.z;
+    int b64_per = (n_b64 + split_k - 1) / split_k;
+    int b64_lo = sk * b64_per;
+    int b64_hi = min(n_b64, b64_lo + b64_per);
+    if (b64_lo >= b64_hi) return;
+
+    __shared__ __align__(128) int8_t s_w[128][80]; // 10 KiB (`40` bf16 -> conflict-free `ldmatrix.x4`!)
+    __shared__ __align__(128) int8_t s_x[128][80]; // 10 KiB
+    __shared__ float s_dw[4][128];                 // 4 x 16-elem Q6_K scales/row
+    __shared__ float2 s_dx[2][128];                // 2 x 32-elem Q8_1_16 magic scale pairs/row
+
+    int64_t rc_stride = (int64_t)n_blocks * 192;
+    int64_t rp_stride = (int64_t)n_blocks * 18;
+    const int8_t* xq = (const int8_t*)a.x;
+
+    int nr_w = tid >> 1;      // 0..127
+    int tk32 = tid & 1;       // 0..1 (32 weights/thread -> 64 weights/row!)
+    int xr0 = tid >> 2;       // 0..63 (2 iters of 64 -> 128 M-rows)
+    int xc16 = (tid & 3) * 16;// 0, 16, 32, 48 (4 threads = 64B coalesced!)
+    int r_glob = n_cta + nr_w;
+    bool r_ok = (r_glob < a.n);
+    const uint8_t* w_rc = r_ok ? (a.codes + (int64_t)r_glob * rc_stride) : nullptr;
+    const uint8_t* w_rp = r_ok ? (a.params + (int64_t)r_glob * rp_stride) : nullptr;
+
+    float acc[2][8][4] = {{{0.f}}};
+
+    for (int b64 = b64_lo; b64 < b64_hi; ++b64) {
+        int k0 = b64 * 64 + xc16;
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            int mr = s * 64 + xr0;
+            int mg = m_cta + mr;
+            int8_t* dx_dst = &s_x[mr][xc16];
+#if LF_ARCH >= 800
+            if (mg < a.m) {
+                lf_cp_async_cg_16(dx_dst, xq + (int64_t)mg * a.k + k0);
+            } else {
+                *(uint4*)dx_dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+#else
+            *(uint4*)dx_dst = (mg < a.m) ? __ldg((const uint4*)(xq + (int64_t)mg * a.k + k0)) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+        }
+#if LF_ARCH >= 800
+        lf_cp_async_commit();
+#endif
+        {
+            int mr = tid >> 1;
+            int ks = tid & 1;
+            int mg_s = m_cta + mr;
+            if (mg_s < a.m) {
+                float2 d0 = __ldg(a.x_q8_ds + (int64_t)mg_s * n_sub16 + b64 * 4 + ks * 2);
+                s_dx[ks][mr] = qsc_magic_scale_pair(d0.x);
+            } else {
+                s_dx[ks][mr] = make_float2(0.f, 0.f);
+            }
+        }
+        {
+            int8_t* dst32 = &s_w[nr_w][tk32 * 32];
+            if (r_ok) {
+                int b32 = b64 * 2 + tk32;
+                int blk = b32 >> 3;
+                int ib32 = b32 & 7;
+                int half128 = ib32 >> 2;
+                int q_grp = ib32 & 3;
+                const uint8_t* pp = w_rp + (int64_t)blk * 18;
+                const uint8_t* bc = w_rc + (int64_t)blk * 192;
+                const uint8_t* qlp = bc + half128 * 64 + (q_grp & 1) * 32;
+                const uint8_t* qhp = bc + 128 + half128 * 32;
+                float d = qsc_f16_ua(pp + 16) * tsc;
+                s_dw[tk32 * 2 + 0][nr_w] = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 0);
+                s_dw[tk32 * 2 + 1][nr_w] = d * (float)(int8_t)__ldg(pp + half128 * 8 + q_grp * 2 + 1);
+                int nib_sh = (q_grp >> 1) * 4;
+                int qh_sh = q_grp * 2;
+                uint4 ql0 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 0));
+                uint4 qh0 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 0));
+                uint4 ql1 = qsc_ldcs_l2_256_u4((const uint4*)(qlp + 16));
+                uint4 qh1 = qsc_ldcs_l2_256_u4((const uint4*)(qhp + 16));
+                *(uint4*)(dst32 + 0) = make_uint4(
+                    qsc_sub32_4(((ql0.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.x >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql0.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.y >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql0.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.z >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql0.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh0.w >> qh_sh) & 0x03030303u) << 4))
+                );
+                *(uint4*)(dst32 + 16) = make_uint4(
+                    qsc_sub32_4(((ql1.x >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.x >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql1.y >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.y >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql1.z >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.z >> qh_sh) & 0x03030303u) << 4)),
+                    qsc_sub32_4(((ql1.w >> nib_sh) & 0x0F0F0F0Fu) | (((qh1.w >> qh_sh) & 0x03030303u) << 4))
+                );
+            } else {
+                *(uint4*)(dst32 + 0)  = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)(dst32 + 16) = make_uint4(0u, 0u, 0u, 0u);
+                s_dw[tk32 * 2 + 0][nr_w] = 0.f;
+                s_dw[tk32 * 2 + 1][nr_w] = 0.f;
+            }
+        }
+#if LF_ARCH >= 800
+        lf_cp_async_wait<0>();
+#endif
+        __syncthreads();
+
+#pragma unroll 1
+        for (int ks = 0; ks < 2; ++ks) {
+            int col_bf = ks * 16;
+            uint32_t af0[4], af1[4];
+            qsc_ldsm4_a(af0, (const bf16_t*)&s_w[0][0], 40, wn * 32 + 0, col_bf);
+            qsc_ldsm4_a(af1, (const bf16_t*)&s_w[0][0], 40, wn * 32 + 16, col_bf);
+            auto fold16 = [&](float (&dst)[4], const uint32_t (&a_op)[4], uint32_t b0, uint32_t b1,
+                              int w_row0, int ma) {
+                int32_t id0[4], id1[4];
+                qsc_imma_s8_m16n8k16_seed(id0, a_op[0], a_op[1], b0);
+                qsc_imma_s8_m16n8k16_seed(id1, a_op[2], a_op[3], b1);
+                float dwa0 = s_dw[ks * 2 + 0][w_row0],     dwb0 = s_dw[ks * 2 + 0][w_row0 + 8];
+                float dwa1 = s_dw[ks * 2 + 1][w_row0],     dwb1 = s_dw[ks * 2 + 1][w_row0 + 8];
+                float2 dxa = s_dx[ks][ma], dxb = s_dx[ks][ma + 1];
+                dst[0] = fmaf(fmaf(__int_as_float(id0[0]), dxa.x, dxa.y), dwa0,
+                         fmaf(fmaf(__int_as_float(id1[0]), dxa.x, dxa.y), dwa1, dst[0]));
+                dst[1] = fmaf(fmaf(__int_as_float(id0[1]), dxb.x, dxb.y), dwa0,
+                         fmaf(fmaf(__int_as_float(id1[1]), dxb.x, dxb.y), dwa1, dst[1]));
+                dst[2] = fmaf(fmaf(__int_as_float(id0[2]), dxa.x, dxa.y), dwb0,
+                         fmaf(fmaf(__int_as_float(id1[2]), dxa.x, dxa.y), dwb1, dst[2]));
+                dst[3] = fmaf(fmaf(__int_as_float(id0[3]), dxb.x, dxb.y), dwb0,
+                         fmaf(fmaf(__int_as_float(id1[3]), dxb.x, dxb.y), dwb1, dst[3]));
+            };
+#pragma unroll
+            for (int mp = 0; mp < 4; ++mp) {
+                int mb = wm * 64 + mp * 16;
+                uint32_t bf[4];
+                qsc_ldsm4_b(bf, (const bf16_t*)&s_x[0][0], 40, mb, col_bf);
+                int m0a = mb + 2 * t0;
+                int m1a = m0a + 8;
+                fold16(acc[0][2 * mp + 0], af0, bf[0], bf[1], wn * 32 + 0 + g, m0a);
+                fold16(acc[0][2 * mp + 1], af0, bf[2], bf[3], wn * 32 + 0 + g, m1a);
+                fold16(acc[1][2 * mp + 0], af1, bf[0], bf[1], wn * 32 + 16 + g, m0a);
+                fold16(acc[1][2 * mp + 1], af1, bf[2], bf[3], wn * 32 + 16 + g, m1a);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (base_mode == 0) {
+        bf16_t* out_bf = (bf16_t*)a.out;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_bf[(int64_t)m0 * a.n + n0] = lf_tobf(acc[ni][mi][0]);
+                    if (ok1) out_bf[(int64_t)m0 * a.n + n1] = lf_tobf(acc[ni][mi][2]);
+                }
+                if (m1 < a.m) {
+                    if (ok0) out_bf[(int64_t)m1 * a.n + n0] = lf_tobf(acc[ni][mi][1]);
+                    if (ok1) out_bf[(int64_t)m1 * a.n + n1] = lf_tobf(acc[ni][mi][3]);
+                }
+            }
+        }
+    } else if (base_mode == 1) {
+        float* out_f = (float*)a.out;
+        if (split_k > 1) out_f += (int64_t)(int)blockIdx.z * (int64_t)a.m * a.n;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
+            bool ok0 = (n0 < a.n), ok1 = (n1 < a.n);
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
+                if (m0 < a.m) {
+                    if (ok0) out_f[(int64_t)m0 * a.n + n0] = acc[ni][mi][0];
+                    if (ok1) out_f[(int64_t)m0 * a.n + n1] = acc[ni][mi][2];
+                }
+                if (m1 < a.m) {
+                    if (ok0) out_f[(int64_t)m1 * a.n + n0] = acc[ni][mi][1];
+                    if (ok1) out_f[(int64_t)m1 * a.n + n1] = acc[ni][mi][3];
+                }
+            }
+        }
+    } else {
+        float* out_f = (float*)a.out;
+        float inv_sc = (a.softcap > 0.f) ? (1.f / a.softcap) : 0.f;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            int n0 = n_cta + wn * 32 + ni * 16 + g, n1 = n0 + 8;
+#pragma unroll
+            for (int mi = 0; mi < 8; ++mi) {
+                int m0 = m_cta + wm * 64 + mi * 8 + 2 * t0, m1 = m0 + 1;
+                auto w_logit = [&](int mr, int nc, float v) {
+                    if (mr < a.m && nc < a.n) {
+                        if (a.unpadded_n > 0 && nc >= a.unpadded_n) v = -INFINITY;
+                        else if (a.softcap > 0.f) v = qsc_apply_softcap_noinline(v, a.softcap, inv_sc);
+                        out_f[(int64_t)mr * a.n + nc] = v;
+                    }
+                };
+                w_logit(m0, n0, acc[ni][mi][0]); w_logit(m1, n0, acc[ni][mi][1]);
+                w_logit(m0, n1, acc[ni][mi][2]); w_logit(m1, n1, acc[ni][mi][3]);
+            }
+        }
+    }
+}
+
 // Swap-AB `IMMA.16832.S32.S8` Small-Batch Verify Kernel (`2 <= M <= 8`, `BN = 64` weight rows, `BK = 64`, `128` threads):
 // Decodes every quantized weight ONCE across all 2..8 verify tokens via `qsc_unpack64_s8`, streams X with `cp.async.cg`,
 // uses `0x4B400000` magic seed (zero `I2FP`!), `ldmatrix.x2` for B (`8 x 32`), and supports Split-K on narrow matrices!
@@ -2568,21 +2917,31 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_splitk_reduce_f32(const
 }
 
 // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` `BK=128` Grouped MoE `w13` (`BN=64 [32 gate + 32 up], BM=32 pairs, BK=128`, `128` threads):
-// Zero BF16/FP16 dequant, `qsc_unpack64_s8` (2x fewer headers/weights/barriers!), `cp.async.cg` X overlapped with W unpack, `~28 KiB` smem!
+// Zero BF16/FP16 dequant, `qsc_unpack64_s8` + SMEM-grid `IQ3_S`/`IQ3_XXS`, `cp.async.cg` X overlapped with W unpack,
+// and unioned SMEM epilogue (`~18.5–20.5 KiB` smem -> `4 CTAs/SM`!).
 template <int FMT>
 LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K);
     constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M);
+    constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
+    __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
-    __shared__ __align__(128) int8_t s_w[64][144];
-    __shared__ __align__(128) int8_t s_x[32][144];
+    union SharedTileEp {
+        struct {
+            int8_t w[64][144];
+            int8_t x[32][144];
+        } tile;
+        struct {
+            float gate[32][33];
+            float up[32][33];
+        } ep;
+    };
+    __shared__ __align__(128) SharedTileEp sm;
     __shared__ float s_dw[SUB16 ? 8 : 4][64];
     __shared__ float2 s_dx[4][32];
     __shared__ float s_mw[4][HAS_MIN ? 64 : 1];
     __shared__ float s_sx[4][HAS_MIN ? 32 : 1];
     __shared__ int32_t s_pairs[32];
-    __shared__ float s_gate[32][33];
-    __shared__ float s_up[32][33];
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -2595,6 +2954,13 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     int xc4 = tid & 3;        // 0..3
     int xc16 = xc4 * 16;      // 0, 16, 32, 48
 
+    if constexpr (FMT == QSC_FMT_IQ3S) {
+#pragma unroll
+        for (int i = tid; i < 512; i += 128) s_grid[i] = QSC_IQ3S_GRID[i];
+    } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
+#pragma unroll
+        for (int i = tid; i < 256; i += 128) s_grid[i] = QSC_IQ3XXS_GRID[i];
+    }
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
 
@@ -2648,11 +3014,11 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
                 int tok = pid / a.top_k;
                 const int8_t* src0 = a.x_q8 + (int64_t)tok * a.hidden + k0;
 #if LF_ARCH >= 800
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(lf_smem_u32(&s_x[xr][xc16])),      "l"(src0)      : "memory");
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(lf_smem_u32(&s_x[xr][xc16 + 64])), "l"(src0 + 64) : "memory");
+                lf_cp_async_cg_16(&sm.tile.x[xr][xc16],      src0);
+                lf_cp_async_cg_16(&sm.tile.x[xr][xc16 + 64], src0 + 64);
 #else
-                *(uint4*)&s_x[xr][xc16]      = __ldg((const uint4*)src0);
-                *(uint4*)&s_x[xr][xc16 + 64] = __ldg((const uint4*)(src0 + 64));
+                *(uint4*)&sm.tile.x[xr][xc16]      = __ldg((const uint4*)src0);
+                *(uint4*)&sm.tile.x[xr][xc16 + 64] = __ldg((const uint4*)(src0 + 64));
 #endif
                 int s16 = b128 * 8 + xc4 * 2;
                 float2 d0 = __ldg(a.x_ds + (int64_t)tok * n_sub16 + s16);
@@ -2662,8 +3028,8 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
                     s_sx[xc4][xr] = d0.y + d1.y;
                 }
             } else {
-                *(uint4*)&s_x[xr][xc16]      = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4*)&s_x[xr][xc16 + 64] = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)&sm.tile.x[xr][xc16]      = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)&sm.tile.x[xr][xc16 + 64] = make_uint4(0u, 0u, 0u, 0u);
                 s_dx[xc4][xr] = make_float2(0.f, 0.f);
                 if constexpr (HAS_MIN) s_sx[xc4][xr] = 0.f;
             }
@@ -2672,25 +3038,25 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
 #endif
             if constexpr (SUB16) {
                 float dl0, dl1, dl2, dl3;
-                qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, esc, &s_w[nr_w][tk64 * 64 + 0],  dl0, dl1);
-                qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, esc, &s_w[nr_w][tk64 * 64 + 32], dl2, dl3);
+                qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, esc, &sm.tile.w[nr_w][tk64 * 64 + 0],  dl0, dl1);
+                qsc_unpack32_s8_sub16<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, esc, &sm.tile.w[nr_w][tk64 * 64 + 32], dl2, dl3);
                 s_dw[tk64 * 4 + 0][nr_w] = dl0;
                 s_dw[tk64 * 4 + 1][nr_w] = dl1;
                 s_dw[tk64 * 4 + 2][nr_w] = dl2;
                 s_dw[tk64 * 4 + 3][nr_w] = dl3;
-            } else if constexpr (FMT == QSC_FMT_IQ4XS || FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q8) {
-                float dl0, ml0, dl1, ml1;
-                qsc_unpack64_s8<FMT>(w_rc, w_rp, b128 * 2 + tk64, esc, &s_w[nr_w][tk64 * 64], dl0, ml0, dl1, ml1);
+            } else if constexpr (FMT == QSC_FMT_IQ3S) {
+                float dl0, dl1;
+                qsc_unpack64_s8_iq3s_smem(w_rc, w_rp, b128 * 2 + tk64, esc, s_grid, &sm.tile.w[nr_w][tk64 * 64], dl0, dl1);
                 s_dw[tk64 * 2 + 0][nr_w] = dl0;
                 s_dw[tk64 * 2 + 1][nr_w] = dl1;
-                if constexpr (HAS_MIN) {
-                    s_mw[tk64 * 2 + 0][nr_w] = ml0;
-                    s_mw[tk64 * 2 + 1][nr_w] = ml1;
-                }
+            } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
+                float dl0, dl1;
+                qsc_unpack64_s8_iq3xxs_smem(w_rc, w_rp, b128 * 2 + tk64, esc, s_grid, &sm.tile.w[nr_w][tk64 * 64], dl0, dl1);
+                s_dw[tk64 * 2 + 0][nr_w] = dl0;
+                s_dw[tk64 * 2 + 1][nr_w] = dl1;
             } else {
                 float dl0, ml0, dl1, ml1;
-                qsc_unpack32_s8<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, esc, &s_w[nr_w][tk64 * 64 + 0],  dl0, ml0);
-                qsc_unpack32_s8<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, esc, &s_w[nr_w][tk64 * 64 + 32], dl1, ml1);
+                qsc_unpack64_s8<FMT>(w_rc, w_rp, b128 * 2 + tk64, esc, &sm.tile.w[nr_w][tk64 * 64], dl0, ml0, dl1, ml1);
                 s_dw[tk64 * 2 + 0][nr_w] = dl0;
                 s_dw[tk64 * 2 + 1][nr_w] = dl1;
                 if constexpr (HAS_MIN) {
@@ -2707,9 +3073,9 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
             for (int ks = 0; ks < 4; ++ks) {
                 int col_bf = ks * 16;
                 uint32_t af[4], bf0[4], bf1[4];
-                qsc_ldsm4_a(af, (const bf16_t*)&s_w[0][0], 72, wid * 16, col_bf);
-                qsc_ldsm4_b(bf0, (const bf16_t*)&s_x[0][0], 72, 0, col_bf);
-                qsc_ldsm4_b(bf1, (const bf16_t*)&s_x[0][0], 72, 16, col_bf);
+                qsc_ldsm4_a(af, (const bf16_t*)&sm.tile.w[0][0], 72, wid * 16, col_bf);
+                qsc_ldsm4_b(bf0, (const bf16_t*)&sm.tile.x[0][0], 72, 0, col_bf);
+                qsc_ldsm4_b(bf1, (const bf16_t*)&sm.tile.x[0][0], 72, 16, col_bf);
                 if constexpr (SUB16) {
                     float dwa0 = s_dw[ks * 2 + 0][wid * 16 + g], dwb0 = s_dw[ks * 2 + 0][wid * 16 + 8 + g];
                     float dwa1 = s_dw[ks * 2 + 1][wid * 16 + g], dwb1 = s_dw[ks * 2 + 1][wid * 16 + 8 + g];
@@ -2759,7 +3125,7 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
         }
 
         int ch0 = (wid & 1) * 16 + g, ch1 = ch0 + 8;
-        float (*dst_s)[33] = (wid < 2) ? s_gate : s_up;
+        float (*dst_s)[33] = (wid < 2) ? sm.ep.gate : sm.ep.up;
 #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             int m0 = mi * 8 + 2 * t0, m1 = m0 + 1;
@@ -2771,7 +3137,7 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
         for (int mr = wid; mr < m_cnt; mr += 4) {
             int pid = s_pairs[mr];
             int col = inter_base + lane;
-            float val = (col < a.inter) ? qsc_moe_act(s_gate[mr][lane], s_up[mr][lane], a.act_kind & 0xFF, a.gate_cap, a.up_cap) : 0.f;
+            float val = (col < a.inter) ? qsc_moe_act(sm.ep.gate[mr][lane], sm.ep.up[mr][lane], a.act_kind & 0xFF, a.gate_cap, a.up_cap) : 0.f;
             float amax = lf_warp_max(fabsf(val));
             float d = amax / 127.f;
             float inv = (amax > 0.f) ? (127.f / amax) : 0.f;
@@ -2789,11 +3155,13 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
 }
 
 // FULL-RATE `284 TOPS` `IMMA.16832.S32.S8` `BK=128` Grouped MoE `w2` (`BN=64, BM=32 pairs, BK=128`, `128` threads):
-// Streams `mid_q8` (`int8`) via `cp.async.cg` overlapped with `qsc_unpack64_s8`, `~20 KiB` smem -> `4-5 CTAs/SM`!
+// Streams `mid_q8` (`int8`) via `cp.async.cg` overlapped with `qsc_unpack64_s8` + SMEM-grid `IQ3_S`/`IQ3_XXS` (`~18-20 KiB` smem -> `4 CTAs/SM`!).
 template <int FMT>
 LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     constexpr bool HAS_MIN = (FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K);
     constexpr bool SUB16 = (FMT == QSC_FMT_IQ2S || FMT == QSC_FMT_IQ2XS || FMT == QSC_FMT_IQ1M);
+    constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
+    __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
     __shared__ __align__(128) int8_t s_w[64][144];
     __shared__ __align__(128) int8_t s_x[32][144];
@@ -2815,6 +3183,13 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     int xc4 = tid & 3;
     int xc16 = xc4 * 16;
 
+    if constexpr (FMT == QSC_FMT_IQ3S) {
+#pragma unroll
+        for (int i = tid; i < 512; i += 128) s_grid[i] = QSC_IQ3S_GRID[i];
+    } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
+#pragma unroll
+        for (int i = tid; i < 256; i += 128) s_grid[i] = QSC_IQ3XXS_GRID[i];
+    }
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
 
@@ -2864,8 +3239,8 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
             if (pid >= 0) {
                 const int8_t* src0 = a.mid_q8 + (int64_t)pid * a.inter + b128 * 128 + xc16;
 #if LF_ARCH >= 800
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(lf_smem_u32(&s_x[xr][xc16])),      "l"(src0)      : "memory");
-                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(lf_smem_u32(&s_x[xr][xc16 + 64])), "l"(src0 + 64) : "memory");
+                lf_cp_async_cg_16(&s_x[xr][xc16],      src0);
+                lf_cp_async_cg_16(&s_x[xr][xc16 + 64], src0 + 64);
 #else
                 *(uint4*)&s_x[xr][xc16]      = __ldg((const uint4*)src0);
                 *(uint4*)&s_x[xr][xc16 + 64] = __ldg((const uint4*)(src0 + 64));
@@ -2894,19 +3269,19 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
                 s_dw[tk64 * 4 + 1][nr_w] = dl1;
                 s_dw[tk64 * 4 + 2][nr_w] = dl2;
                 s_dw[tk64 * 4 + 3][nr_w] = dl3;
-            } else if constexpr (FMT == QSC_FMT_IQ4XS || FMT == QSC_FMT_Q4K || FMT == QSC_FMT_Q5K || FMT == QSC_FMT_Q8) {
-                float dl0, ml0, dl1, ml1;
-                qsc_unpack64_s8<FMT>(w_rc, w_rp, b128 * 2 + tk64, row_sc, &s_w[nr_w][tk64 * 64], dl0, ml0, dl1, ml1);
+            } else if constexpr (FMT == QSC_FMT_IQ3S) {
+                float dl0, dl1;
+                qsc_unpack64_s8_iq3s_smem(w_rc, w_rp, b128 * 2 + tk64, row_sc, s_grid, &s_w[nr_w][tk64 * 64], dl0, dl1);
                 s_dw[tk64 * 2 + 0][nr_w] = dl0;
                 s_dw[tk64 * 2 + 1][nr_w] = dl1;
-                if constexpr (HAS_MIN) {
-                    s_mw[tk64 * 2 + 0][nr_w] = ml0;
-                    s_mw[tk64 * 2 + 1][nr_w] = ml1;
-                }
+            } else if constexpr (FMT == QSC_FMT_IQ3XXS) {
+                float dl0, dl1;
+                qsc_unpack64_s8_iq3xxs_smem(w_rc, w_rp, b128 * 2 + tk64, row_sc, s_grid, &s_w[nr_w][tk64 * 64], dl0, dl1);
+                s_dw[tk64 * 2 + 0][nr_w] = dl0;
+                s_dw[tk64 * 2 + 1][nr_w] = dl1;
             } else {
                 float dl0, ml0, dl1, ml1;
-                qsc_unpack32_s8<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, row_sc, &s_w[nr_w][tk64 * 64 + 0],  dl0, ml0);
-                qsc_unpack32_s8<FMT>(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, row_sc, &s_w[nr_w][tk64 * 64 + 32], dl1, ml1);
+                qsc_unpack64_s8<FMT>(w_rc, w_rp, b128 * 2 + tk64, row_sc, &s_w[nr_w][tk64 * 64], dl0, ml0, dl1, ml1);
                 s_dw[tk64 * 2 + 0][nr_w] = dl0;
                 s_dw[tk64 * 2 + 1][nr_w] = dl1;
                 if constexpr (HAS_MIN) {
@@ -2993,18 +3368,18 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq4xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ4XS>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_q4k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q4K>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_q5k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q5K>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_q8_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q8>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq3s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ3S>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq3xxs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ3XXS>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq2xxs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2XXS>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq2s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2S>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq2xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2XS>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq4nl_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ4NL>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq1s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1S>(a); }
-extern "C" __global__ __launch_bounds__(128, 3) void qsc_moe_w13_iq1m_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1M>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq4xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ4XS>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q4k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q4K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q5k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q5K>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_q8_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_Q8>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq3s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ3S>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq3xxs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ3XXS>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq2xxs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2XXS>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq2s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2S>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq2xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ2XS>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq4nl_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ4NL>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq1s_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1S>(a); }
+extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w13_iq1m_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_imma32_impl<QSC_FMT_IQ1M>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_iq4xs_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_IQ4XS>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q4k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q4K>(a); }
 extern "C" __global__ __launch_bounds__(128, 4) void qsc_moe_w2_q5k_imma32(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_imma32_impl<QSC_FMT_Q5K>(a); }
