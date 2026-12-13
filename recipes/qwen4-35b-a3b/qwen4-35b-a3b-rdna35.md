@@ -1,0 +1,81 @@
+# Qwen4-35B-A3B & Swift-Qwen4-35B-A3B on AMD RDNA 3.5 (Strix Point `gfx1150` / Strix Halo `gfx1151`)
+
+This recipe covers running **Qwen4-35B-A3B** and **Swift-Qwen4-35B-A3B** (`qwen4exp`, 35B MoE + 20.5B Engram/N-Gram PLE + 2B MTP) on **AMD RDNA 3.5 Vulkan (`RADV`)** unified-memory APUs — including **Strix Point** (Radeon 880M/890M `gfx1150`, 64 GiB RAM) and **Strix Halo** (Radeon 8060S `gfx1151`, 64–128 GiB RAM).
+
+---
+
+## Key Capabilities on RDNA 3.5 Vulkan
+
+- **Zero-copy `mmap` Engram / N-Gram PLE (`0 GiB` GPU VRAM):** Automatically discovers shard-2 `*-00002-of-00002.gguf` or standalone Swift-Qwen4 `engram/*.{gguf,gguf_file}` / `ngram/*.{gguf,gguf_file}` tables in `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (ranking compact `IQ4_NL`/`Q5_1`/`Q8_0` ahead of 41 GiB `BF16`), or pass `--ple <path>`.
+- **FP16 GDN State (`gdn_f16`) + `ReplaySSM` (`batch_m = 8`):** Uses a single 30 MiB FP16 GDN state slot (instead of 9 × 60 MiB = 540 MiB), unlocking **8-token `ShadowBurstDrafter` / OpenAI `"prediction"` `BurstEdit`**, **Hybrid MTP+Burst**, and **Block-8 DFlash 2** (`dflash-Qwen4-*.gguf` across all 21 quant formats) while cutting GPU memory to **`19.47 GiB`** at `ctx=4096`.
+- **Single-pass batched `Q6KP` LM head + 49,152-row Q4_K MTP shortlist:** `M=1,2` use planar `Q6KP` screening (69.5% of Q6_K bytes); `M=4,8` use single-pass batched `Q6KP_OP_FULL_LOGITS` (reads `output.weight` once across all 8 tokens); MTP draft LM head uses a 49,152-row Q4_K shortlist (100% lossless target verification).
+- **128-bit RDNA 3.5 GEMVs & Swift-Qwen4 GSQ-RCO quants:** 128-bit `ivec4`/`uvec4` loads in `gemv_q8.comp` and `gemv_kq.comp` (`Q4_K`/`Q5_K`), plus 16 lanes/block + LDS-cached lookup grids for `IQ3_S` and `IQ3_XXS` in `gemv_id_misc.comp`.
+- **Wave32 FP16 WMMA Prefill + Parallel LDS MoE Sort:** `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`, `qwen4_gdn_chunk_wmma` (FP16 state), `qwen4_qsa_fa_wmma`, 22× faster parallel LDS atomic `PF_OP_MOE_SORT_TILES`, and register-cached fused `PF_OP_MOE_SHEXP_COMBINE`.
+
+---
+
+## Quick Start
+
+### 1. Check Memory Budget & Auto-Discovered PLE Table
+```bash
+./target/release/lunatic-local info \
+  models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ctx 8192
+```
+Example output on 64 GiB Strix Point (`36.29 GiB` RADV UMA heap):
+```text
+models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf: 41 blocks (11 full-attention, 30 linear), hidden 2048, arch qwen4exp
+
+  ctx 8192 x 1 slot(s) @ TP=1 (per-card footprint)
+  weights  18.77 GiB
+  kv        0.17 GiB
+  state     0.18 GiB
+  fixed     0.29 GiB
+  ------------------
+  total    19.41 GiB / card   (GPU heap 36.29 GiB / card)
+  ple     models/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf (zero-copy mmap)
+```
+
+### 2. Serve Qwen4-35B-A3B or Swift-Qwen4-35B-A3B
+```bash
+# Qwen4-35B-A3B (auto-discovers shard-2 PLE + embedded blk.40 MTP or sibling MTP/dflash-*.gguf)
+./target/release/lunatic-local serve \
+  models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 32768
+
+# Swift-Qwen4-35B-A3B GSQ-RCO (auto-discovers ./engram/*.gguf_file & ./Strata_mtp-*.gguf, or pass --ple)
+./target/release/lunatic-local serve \
+  models/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S.gguf \
+  --ple models/engram/Swift-Qwen4-35B-A3B-engram-IQ4_NL.gguf_file \
+  --host 127.0.0.1 --port 8080 --ctx 65536
+```
+
+### 3. Benchmark (`perf_qwen4`)
+```bash
+# Plain + MTP speculative decode & greedy parity check
+./target/release/perf_qwen4 \
+  --model models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ctx 4096 --n-gen 64 --mtp
+
+# Per-category GPU profiling (M=1 decode & M=8 verify) and pp512 prefill
+./target/release/perf_qwen4 \
+  --model models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ctx 4096 --profile
+./target/release/perf_qwen4 \
+  --model models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ctx 4096 --pp 512 --profile-pp
+```
+
+---
+
+## Verified Benchmarks (`Qwen4-35B-A3B-UD-IQ4_XS` + `IQ4_NL` PLE)
+
+Measured on **AMD Strix Point (Radeon 880M/890M `gfx1150`, 16 CUs, RADV Vulkan)** with `ctx=4096`, `kv=f16`, `gdn=f16`, `replay_ssm=true`, `batch_m=8`:
+
+| Workload | Strix Point (`gfx1150`, live) | Strix Halo (`gfx1151`, 40 CUs / 256 GB/s est.) |
+|---|---|---|
+| **M=1 Plain Decode** | **`26.91–26.93 tok/s`** (`37.13 ms`, ~81 GB/s eff.) | ~70–78 tok/s |
+| **M=2 MTP Spec Decode** | **`42.26 tok/s`** (`100%` parity) | ~110–120 tok/s |
+| **M=8 Burst / DFlash2 Verify** | **`124.9–131.3 tok/s`** (`60.9–64.1 ms`) | ~330–370 tok/s |
+| **Prefill (`pp512`)** | **`599.5 tok/s`** (`854.1 ms`) | ~1,500–1,800+ tok/s |
+| **GPU Footprint** | **`19.47 GiB`** (`batch_m=8`, `0 GiB` VRAM PLE) | **`19.47 GiB`** (leaves 75+ GiB on 96–128 GiB Halo) |
