@@ -2407,6 +2407,51 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
     assert_eq!(samp_a, samp_b, "sampled T=0.6 MTP+Burst rejection sampling not seed-deterministic");
     assert!(st_samp.drafted > 0, "expected blk.40 MTP drafts at T=0.6, got drafted=0");
 
+    // 7. Direct bit-exact draft-token & KV parity between batched M=2 `cmd_mtp_acc_and_draft` and sequential
+    //    2x M=1 `[kv_only(d0) + draft(bonus)]` under high-acceptance `T = 2.5` MTP-only rejection sampling!
+    let scfg_hi = SampleCfg { temp: 2.5, top_p: 1.0, top_k: 0, min_p: 0.0 };
+    eng.reset_state(&gpu)?;
+    let mut hi_batched = Vec::new();
+    let st_hi_b = eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &sparse_prompt[..16],
+        32,
+        1,
+        Some((&scfg_hi, 777)),
+        None,
+        &[],
+        &mut |t| {
+            hi_batched.push(t);
+            true
+        },
+    )?;
+    assert!(
+        st_hi_b.accepted >= 1,
+        "expected >= 1 accepted k=1 MTP rounds at T=2.5 to exercise cmd_mtp_acc_and_draft, got {}",
+        st_hi_b.accepted
+    );
+    unsafe { std::env::set_var("LUNATIC_NO_BATCH_MTP_ACC", "1") };
+    let mut eng_seq = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 8, None, true)?;
+    unsafe { std::env::remove_var("LUNATIC_NO_BATCH_MTP_ACC") };
+    let mut hi_seq = Vec::new();
+    let st_hi_s = eng_seq.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &sparse_prompt[..16],
+        32,
+        1,
+        Some((&scfg_hi, 777)),
+        None,
+        &[],
+        &mut |t| {
+            hi_seq.push(t);
+            true
+        },
+    )?;
+    assert_eq!(st_hi_b.accepted, st_hi_s.accepted, "batched M=2 cmd_mtp_acc_and_draft acceptance count diverged");
+    assert_eq!(hi_batched, hi_seq, "batched M=2 cmd_mtp_acc_and_draft draft/KV stream diverged from sequential 2x M=1");
+
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -2612,7 +2657,6 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
 
     let trunk_path = tmp.join("Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S.gguf");
     write_gguf(&trunk_path, &kv, n_kv, &tensors)?;
-    drop(tensors);
 
     let mut ple_kv = Vec::new();
     put_kv_str(&mut ple_kv, "general.architecture", "qwen4exp");
@@ -2742,6 +2786,15 @@ fn bench_swift_qwen4_35b_gsq_rco_iq3s_on_m4() -> Result<()> {
         47.0 / samp_dec_s,
         st_samp.drafted
     );
+
+    if std::env::var_os("LUNATIC_BENCH_PROFILE").is_some() {
+        eprintln!("\n--- DECODE & VERIFY CATEGORY PROFILE ---");
+        eng.profile_categories(&gpu, 11, 64)?;
+        eprintln!("\n--- PREFILL pp512 (DENSE) CATEGORY PROFILE ---");
+        eng.profile_prefill(&gpu, 512)?;
+        eprintln!("\n--- PREFILL pp256 @ pos=2048 (SPARSE-QSA) CATEGORY PROFILE ---");
+        eng.profile_prefill_at(&gpu, 2048, 256)?;
+    }
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

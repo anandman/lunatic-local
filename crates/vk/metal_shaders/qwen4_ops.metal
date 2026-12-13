@@ -674,11 +674,16 @@ kernel void main0(
 
     if (op == Q4_OP_MTP_PREP_Q) {
         uint s = wg_id.x;
+        uint tok_m = wg_id.y;
         uint n = pc.a0;
+        uint hc = max(pc.a1, 1u);
+        uint ms = tok_m * hc + s;
+        uint ebase = tok_m * n;
         uint sbase = s * n;
+        uint hbase = ms * n;
         float sse = 0.0f, ssh = 0.0f;
         for (uint i = t; i < n; i += 256u) {
-            float ev = b0f[i], hv = b1f[sbase + i];
+            float ev = b0f[ebase + i], hv = b1f[hbase + i];
             sse = fma(ev, ev, sse);
             ssh = fma(hv, hv, ssh);
         }
@@ -689,14 +694,14 @@ kernel void main0(
         float sce = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) / float(n) + pc.f0);
         float sch = rsqrt(((sm1[0]+sm1[1]) + (sm1[2]+sm1[3]) + (sm1[4]+sm1[5]) + (sm1[6]+sm1[7])) / float(n) + pc.f0);
         uint n_grp = n >> 5u;
-        uint g_base = s * (2u * n_grp);
+        uint g_base = ms * (2u * n_grp);
         for (uint g = warp; g < n_grp; g += 8u) {
             uint i = g * 32u + lane;
-            float ye = b0f[i] * sce * b2f[i];
-            float yh = b1f[sbase + i] * sch * b2f[n + sbase + i];
+            float ye = b0f[ebase + i] * sce * b2f[i];
+            float yh = b1f[hbase + i] * sch * b2f[n + sbase + i];
             if (pc.a2 != 0u) {
-                b5f[s * (2u * n) + i] = ye;
-                b5f[s * (2u * n) + n + i] = yh;
+                b5f[ms * (2u * n) + i] = ye;
+                b5f[ms * (2u * n) + n + i] = yh;
             }
             warp_quant_store(ye, lane, g_base + g, g_base + g, b3i, b4f);
             warp_quant_store(yh, lane, g_base + n_grp + g, g_base + n_grp + g, b3i, b4f);

@@ -38,10 +38,10 @@ struct Pc {
 constexpr constant uint BM       = 128u;
 constexpr constant uint BK       = 32u;
 // BN=32 -> STRIDE_H=36 (13.56 KiB < 16 KiB -> 2 WGs/core!); BN=64 -> STRIDE_H=32 (14.56 KiB < 16 KiB -> 2 x 512 = 1,024 threads/core!)
-constexpr constant uint STRIDE_H = (BN == 32u) ? 36u : 32u;
+constexpr constant uint STRIDE_H = (BN <= 32u) ? 36u : 32u;
 constexpr constant uint STRIDE2  = STRIDE_H >> 1u;
 
-constexpr constant uint WG_MOE = (BN == 64u) ? 512u : 256u;
+constexpr constant uint WG_MOE = (BN == 64u) ? 512u : ((BN == 16u) ? 128u : 256u);
 constexpr constant uint N_SG   = WG_MOE >> 5u;
 constexpr constant uint SG_M   = 4u;
 constexpr constant uint SG_N   = N_SG / SG_M;
@@ -106,6 +106,11 @@ inline float pr_h16_moe(device const uint* params, uint byte_off) {
     uint lo = pr8_moe(params, byte_off) | (pr8_moe(params, byte_off + 1u) << 8u);
     return float(as_type<half2>(lo).x);
 }
+inline half2 signed_u8_pair_h2(uchar x, uchar y, uint db_bits, uint signs, uint b0) {
+    float f0 = float(x) * as_type<float>(db_bits ^ (((signs >> b0) & 1u) << 31u));
+    float f1 = float(y) * as_type<float>(db_bits ^ (((signs >> (b0 + 1u)) & 1u) << 31u));
+    return half2(half(f0), half(f1));
+}
 
 inline void load_b256_params(
     uint tid,
@@ -153,6 +158,7 @@ inline void load_w32(
     device const uint* params,
     device const uint* tab,
     threadgroup const uint* sh_p,
+    threadgroup const uchar* sh_ksigns,
     threadgroup const float* iq4_lut,
     threadgroup half2* sh_a
 ) {
@@ -274,11 +280,11 @@ inline void load_w32(
         sh_a[dst + 2u] = half2(float2(float(c1.x), float(c1.y)) * d);
         sh_a[dst + 3u] = half2(float2(float(c1.z), float(c1.w)) * d);
 #elif SPEC_1 == 6u
-        // FMT == 6 (IQ3_S): 64B codes + 46B params/block; grid cached in sh_p[0..511] (zero extra SRAM!).
+        // FMT == 6 (IQ3_S): 64B codes + 46B params/block; 512-entry grid cached in sh_p[0..511] (zero global tab reads!).
         device const uchar* pb8 = reinterpret_cast<device const uchar*>(params) + (total_row * n_blk256 + b256) * 46u;
         float d = float(*reinterpret_cast<device const half*>(pb8));
         uint sc_b = uint(pb8[42u + (ib >> 1u)]);
-        float db = d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u)));
+        uint db_u = as_type<uint>(d * float(1 + 2 * int(((ib & 1u) == 0u) ? (sc_b & 0xFu) : (sc_b >> 4u))));
         uint qhb = uint(pb8[2u + ib]);
         uint cb = (total_row * n_blk256 + b256) * 64u;
         uint cw = codes[(cb + ib * 8u + j4 * 2u) >> 2u];
@@ -286,17 +292,13 @@ inline void load_w32(
         uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * j4)) & 0x100u);
         uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * j4)) & 0x100u);
         uint signs = uint(pb8[10u + ib * 4u + j4]);
-        uchar4 g1 = as_type<uchar4>(tab[3976u + i1]);
-        uchar4 g2 = as_type<uchar4>(tab[3976u + i2]);
+        uchar4 g1 = as_type<uchar4>(sh_p[i1]);
+        uchar4 g2 = as_type<uchar4>(sh_p[i2]);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
-                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
-                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
-                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
-                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
+        sh_a[dst + 0u] = signed_u8_pair_h2(g1.x, g1.y, db_u, signs, 0u);
+        sh_a[dst + 1u] = signed_u8_pair_h2(g1.z, g1.w, db_u, signs, 2u);
+        sh_a[dst + 2u] = signed_u8_pair_h2(g2.x, g2.y, db_u, signs, 4u);
+        sh_a[dst + 3u] = signed_u8_pair_h2(g2.z, g2.w, db_u, signs, 6u);
 #elif SPEC_1 == 7u
         // FMT == 7 (Q3_K): 96B codes (hmask[32] + qs[64]) + 14B params (scales[12] + d[2]) per 256-elem block.
         uint pb = (total_row * n_blk256 + b256) * 14u;
@@ -342,24 +344,20 @@ inline void load_w32(
         sh_a[dst + 2u] = half2(fma(float2(float(w1 & 3u),         float((w1 >>  8u) & 3u)), dl, -ml));
         sh_a[dst + 3u] = half2(fma(float2(float((w1 >> 16u) & 3u), float((w1 >> 24u) & 3u)), dl, -ml));
 #elif SPEC_1 == 9u
-        // FMT == 9 (IQ3_XXS): 96B codes + 2B params/block; grid in sh_p[0..255], ksigns in sh_p[256..383]!
+        // FMT == 9 (IQ3_XXS): 96B codes + 2B params/block; grid in sh_p[0..255], ksigns in sh_ksigns[0..127]!
         uint blk_idx = total_row * n_blk256 + b256;
         uint cb = blk_idx * 96u;
         uint aux = codes[(cb + 64u + 4u * ib) >> 2u];
         float d = float(*reinterpret_cast<device const half*>(reinterpret_cast<device const uchar*>(params) + blk_idx * 2u));
-        float db = d * (0.5f + float(aux >> 28u)) * 0.5f;
+        uint db_u = as_type<uint>(d * (0.5f + float(aux >> 28u)) * 0.5f);
         uint bp = (codes[((cb + 8u * ib) >> 2u) + (j4 >> 1u)] >> (16u * (j4 & 1u))) & 0xFFFFu;
-        uint signs = tab[8u + ((aux >> (7u * j4)) & 127u)];
-        uchar4 g1 = as_type<uchar4>(tab[3720u + (bp & 0xFFu)]), g2 = as_type<uchar4>(tab[3720u + (bp >> 8u)]);
+        uint signs = uint(sh_ksigns[(aux >> (7u * j4)) & 127u]);
+        uchar4 g1 = as_type<uchar4>(sh_p[bp & 0xFFu]), g2 = as_type<uchar4>(sh_p[bp >> 8u]);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
-                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
-                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
-                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
-                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
+        sh_a[dst + 0u] = signed_u8_pair_h2(g1.x, g1.y, db_u, signs, 0u);
+        sh_a[dst + 1u] = signed_u8_pair_h2(g1.z, g1.w, db_u, signs, 2u);
+        sh_a[dst + 2u] = signed_u8_pair_h2(g2.x, g2.y, db_u, signs, 4u);
+        sh_a[dst + 3u] = signed_u8_pair_h2(g2.z, g2.w, db_u, signs, 6u);
 #elif SPEC_1 == 10u || SPEC_1 == 11u || SPEC_1 == 12u
         // FMT == 10 (IQ2_S), 11 (IQ2_XS: GL in sh_p[0..511]), 12 (IQ2_XXS: GL+GH in sh_p[0..511])
         constexpr uint PB = (FMT == 10u) ? 18u : ((FMT == 11u) ? 10u : 2u);
@@ -380,27 +378,24 @@ inline void load_w32(
             db = d * (0.5f + float((j4 < 2u) ? (scb & 0xFu) : (scb >> 4u))) * 0.25f;
             uint qv = (codes[((cb + 8u * ib) >> 2u) + (j4 >> 1u)] >> (16u * (j4 & 1u))) & 0xFFFFu;
             uint gidx = qv & 511u;
-            signs = tab[8u + (qv >> 9u)];
-            g1_u = tab[648u + gidx];
+            signs = uint(sh_ksigns[qv >> 9u]);
+            g1_u = sh_p[gidx];
             g2_u = tab[1160u + gidx];
         } else {
             uint2 u2 = *reinterpret_cast<device const uint2*>(codes + ((cb + 8u * ib) >> 2u));
             db = d * (0.5f + float(u2.y >> 28u)) * 0.25f;
             uint gidx = (u2.x >> (8u * j4)) & 0xFFu;
-            signs = tab[8u + ((u2.y >> (7u * j4)) & 127u)];
-            g1_u = tab[136u + gidx];
-            g2_u = tab[392u + gidx];
+            signs = uint(sh_ksigns[(u2.y >> (7u * j4)) & 127u]);
+            g1_u = sh_p[gidx];
+            g2_u = sh_p[256u + gidx];
         }
+        uint db_u = as_type<uint>(db);
         uchar4 g1 = as_type<uchar4>(g1_u), g2 = as_type<uchar4>(g2_u);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float(g1.x) * (((signs & 1u) != 0u) ? -db : db),
-                               float(g1.y) * (((signs & 2u) != 0u) ? -db : db));
-        sh_a[dst + 1u] = half2(float(g1.z) * (((signs & 4u) != 0u) ? -db : db),
-                               float(g1.w) * (((signs & 8u) != 0u) ? -db : db));
-        sh_a[dst + 2u] = half2(float(g2.x) * (((signs & 16u) != 0u) ? -db : db),
-                               float(g2.y) * (((signs & 32u) != 0u) ? -db : db));
-        sh_a[dst + 3u] = half2(float(g2.z) * (((signs & 64u) != 0u) ? -db : db),
-                               float(g2.w) * (((signs & 128u) != 0u) ? -db : db));
+        sh_a[dst + 0u] = signed_u8_pair_h2(g1.x, g1.y, db_u, signs, 0u);
+        sh_a[dst + 1u] = signed_u8_pair_h2(g1.z, g1.w, db_u, signs, 2u);
+        sh_a[dst + 2u] = signed_u8_pair_h2(g2.x, g2.y, db_u, signs, 4u);
+        sh_a[dst + 3u] = signed_u8_pair_h2(g2.z, g2.w, db_u, signs, 6u);
 #elif SPEC_1 == 13u || SPEC_1 == 14u
         // FMT == 13 (IQ1_S), 14 (IQ1_M)
         constexpr uint PB = (FMT == 13u) ? 18u : 24u;
@@ -502,12 +497,13 @@ inline void load_x32(
     uint tid,
     uint start_idx,
     uint cnt,
+    uint cnt_pad8,
     uint k0,
     uint K,
     uint k_exp,
     device const uint* xu,
     threadgroup const uint* sh_tok_or_slot,
-    threadgroup const float* sh_xsc,
+    threadgroup const float* sh_inv_xsc,
     threadgroup half2* sh_b
 ) {
     constexpr uint X_ROWS_PER_ITER = WG_MOE >> 4u; // 16 for WG=256, 32 for WG=512 (exact 2 iters!)
@@ -515,6 +511,7 @@ inline void load_x32(
     uint lane16 = tid & 15u; // 16 half2s = 32 halfs = 64B coalesced!
     #pragma unroll
     for (uint n_loc = row_g; n_loc < BN; n_loc += X_ROWS_PER_ITER) {
+        if (n_loc >= cnt_pad8) { break; }
         uint dst = n_loc * STRIDE2;
         if (n_loc >= cnt) {
             sh_b[dst + lane16] = half2(0.0h);
@@ -524,7 +521,7 @@ inline void load_x32(
         uint base_u = (row_idx * K + k0) >> 1u;
         uint u = xu[base_u + lane16];
         if (MODE == 2u) {
-            float inv_sc = 1.0f / sh_xsc[n_loc];
+            float inv_sc = sh_inv_xsc[n_loc];
             sh_b[dst + lane16] = half2(
                 float2(as_type<float>((u & 0xFFFFu) << 16u), as_type<float>(u & 0xFFFF0000u)) * inv_sc
             );
@@ -556,8 +553,10 @@ kernel void main0(
     threadgroup half2 sh_a[BM * STRIDE2];
     threadgroup half2 sh_b[BN * STRIDE2];
     threadgroup uint  sh_p[BM * 4u];
+    threadgroup uchar sh_ksigns[128];
     threadgroup uint  sh_tok_or_slot[BN];
     threadgroup float sh_xsc[BN];
+    threadgroup float sh_inv_xsc[BN];
 
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
     threadgroup half* sh_bh = reinterpret_cast<threadgroup half*>(sh_b);
@@ -568,15 +567,33 @@ kernel void main0(
     device const float* ws  = static_cast<device const float*>(ws_raw);
     device const uint*  tab = static_cast<device const uint*>(ws_raw);
 
-    if ((FMT == 0u || FMT == 19u) && tid < 16u) { iq4_lut[tid] = IQ4NL_F[tid]; }
+    if ((FMT == 0u || FMT == 19u) && tid < 16u) {
+        iq4_lut[tid] = IQ4NL_F[tid];
+    } else if (FMT == 6u) {
+        for (uint i = tid; i < 512u; i += WG_MOE) sh_p[i] = tab[3976u + i];
+    } else if (FMT == 9u) {
+        for (uint i = tid; i < 256u; i += WG_MOE) sh_p[i] = tab[3720u + i];
+        if (tid < 128u) sh_ksigns[tid] = uchar(tab[8u + tid]);
+    } else if (FMT == 11u) {
+        for (uint i = tid; i < 512u; i += WG_MOE) sh_p[i] = tab[648u + i];
+        if (tid < 128u) sh_ksigns[tid] = uchar(tab[8u + tid]);
+    } else if (FMT == 12u) {
+        for (uint i = tid; i < 256u; i += WG_MOE) {
+            sh_p[i]        = tab[136u + i];
+            sh_p[256u + i] = tab[392u + i];
+        }
+        if (tid < 128u) sh_ksigns[tid] = uchar(tab[8u + tid]);
+    }
 
     uint tb = 1u + tile_id * 3u;
     uint eid = ttab[tb];
     uint start_idx = ttab[tb + 1u];
     uint cnt = ttab[tb + 2u];
+    uint cnt_pad8 = min(BN, (cnt + 7u) & ~7u);
     if (tid < BN) {
         sh_tok_or_slot[tid] = (tid < cnt) ? sslots[start_idx + tid] : 0u;
         sh_xsc[tid] = 1.0f;
+        sh_inv_xsc[tid] = 1.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -591,7 +608,8 @@ kernel void main0(
             }
             am = simd_max(am);
             if (lane == 0u) {
-                sh_xsc[n_loc] = (am > 0.0f) ? (am * (1.0f / 256.0f)) : 1.0f;
+                sh_xsc[n_loc]     = (am > 0.0f) ? (am * (1.0f / 256.0f)) : 1.0f;
+                sh_inv_xsc[n_loc] = (am > 0.0f) ? (256.0f / am)          : 1.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -603,6 +621,8 @@ kernel void main0(
     uint m_off = sg_m * SUB_M;
     uint n_off = sg_n * SUB_N;
     uint n_blk256 = pc.K >> 8u;
+    bool sg_active = (n_off < cnt);
+    bool sg_has_c1 = (CN8 > 1u) && (n_off + 8u < cnt);
 
     simdgroup_float8x8 acc[RM8][CN8];
     #pragma unroll
@@ -614,28 +634,37 @@ kernel void main0(
     }
 
     for (uint b256 = 0u; b256 < n_blk256; ++b256) {
-        load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, sh_p);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (FMT <= 3u || FMT == 5u) {
+            load_b256_params(tid, eid, r_base, b256, pc.M, n_blk256, params, sh_p);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         for (uint ib = 0u; ib < 8u; ++ib) {
             uint k0 = b256 * 256u + ib * 32u;
-            load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, tab, sh_p, iq4_lut, sh_a);
-            load_x32(tid, start_idx, cnt, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_xsc, sh_b);
+            load_w32(tid, eid, r_base, b256, ib, pc.M, n_blk256, codes, params, tab, sh_p, sh_ksigns, iq4_lut, sh_a);
+            load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            #pragma unroll
-            for (uint ks = 0u; ks < 4u; ++ks) {
-                simdgroup_half8x8 ma[RM8];
+            if (sg_active) {
                 #pragma unroll
-                for (uint r = 0u; r < RM8; ++r) {
-                    simdgroup_load(ma[r], sh_ah + (m_off + r * 8u) * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), false);
-                }
-                #pragma unroll
-                for (uint c = 0u; c < CN8; ++c) {
-                    simdgroup_half8x8 mb;
-                    simdgroup_load(mb, sh_bh + (n_off + c * 8u) * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), true);
+                for (uint ks = 0u; ks < 4u; ++ks) {
+                    simdgroup_half8x8 ma[RM8];
                     #pragma unroll
                     for (uint r = 0u; r < RM8; ++r) {
-                        simdgroup_multiply_accumulate(acc[r][c], ma[r], mb, acc[r][c]);
+                        simdgroup_load(ma[r], sh_ah + (m_off + r * 8u) * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), false);
+                    }
+                    simdgroup_half8x8 mb0;
+                    simdgroup_load(mb0, sh_bh + n_off * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), true);
+                    #pragma unroll
+                    for (uint r = 0u; r < RM8; ++r) {
+                        simdgroup_multiply_accumulate(acc[r][0], ma[r], mb0, acc[r][0]);
+                    }
+                    if (sg_has_c1) {
+                        simdgroup_half8x8 mb1;
+                        simdgroup_load(mb1, sh_bh + (n_off + 8u) * STRIDE_H + ks * 8u, STRIDE_H, ulong2(0, 0), true);
+                        #pragma unroll
+                        for (uint r = 0u; r < RM8; ++r) {
+                            simdgroup_multiply_accumulate(acc[r][1], ma[r], mb1, acc[r][1]);
+                        }
                     }
                 }
             }
@@ -643,13 +672,14 @@ kernel void main0(
         }
     }
 
+    if (!sg_active) { return; }
     float e_ws = (FMT == 3u) ? ws[eid] : 1.0f;
     threadgroup float* sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u;
     uint sub_col = lane >> 2u;
     uint sub_p2  = lane & 3u;
 
-    #pragma unroll
     for (uint c = 0u; c < CN8; ++c) {
+        if (n_off + c * 8u >= cnt) { break; }
         uint n_loc = n_off + c * 8u + sub_col;
         #pragma unroll
         for (uint r = 0u; r < RM8; ++r) {

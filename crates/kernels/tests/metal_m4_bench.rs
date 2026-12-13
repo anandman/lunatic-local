@@ -146,6 +146,7 @@ fn apple_silicon_metal_shader_manifest_is_valid() {
         "qwen4_qsa_fa",
         "qwen4_qsa_fa_sparse",
         "qwen4_qsa_idx",
+        "q6kp_screen",
         "vit_fa_xmx",
     ];
     let metal_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../vk/metal_shaders");

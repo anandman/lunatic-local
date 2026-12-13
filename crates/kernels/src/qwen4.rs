@@ -579,7 +579,17 @@ pub fn pipe_q4_moe_mm_ws_acc(
     exp_scales: &Buf,
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
-    let wg = if cfg!(target_os = "macos") && bn == 64 { 512u32 } else { 256u32 };
+    let wg = if cfg!(target_os = "macos") {
+        if bn == 64 {
+            512u32
+        } else if bn == 16 {
+            128u32
+        } else {
+            256u32
+        }
+    } else {
+        256u32
+    };
     gpu.new_pipe_sg(
         if use_w32 { QWEN4_MOE_MM_WMMA_SPV } else { QWEN4_MOE_MM_SPV },
         &[codes, params, x_f16, sorted_slots, tile_table, aux_in, out, exp_scales],

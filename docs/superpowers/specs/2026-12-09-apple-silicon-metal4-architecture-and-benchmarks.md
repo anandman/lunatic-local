@@ -16,8 +16,8 @@ This document memorializes the architecture, kernel design decisions, negative A
 - **Pre-Recorded Static Decode Command Buffers (`RecordedCmd`)**:
   - Pre-records the entire `436`-dispatch `M=1` token graph with intra-pass `MTL4VisibilityOptionNone` compute-to-compute barriers (`0.22 us/dispatch` submission + execution floor across 1,200 chained dispatches).
 
-### 1.2 27 Hand-Written Apple Silicon MSL Shaders (`crates/vk/metal_shaders/`)
-- Replaced SPIRV-Cross translation of desktop Vulkan subgroup/CoopMat shaders with 27 native MSL shaders compiled offline/at build time via `xcrun metal -std=metal4.0` (with runtime MSL fallback and M5+ `MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d` NAX dispatch hooks).
+### 1.2 28 Hand-Written Apple Silicon MSL Shaders (`crates/vk/metal_shaders/`)
+- Replaced SPIRV-Cross translation of desktop Vulkan subgroup/CoopMat shaders with 28 native MSL shaders (including `q6kp_screen.metal` planar screened `Q6_K` LM-head argmax) compiled offline/at build time via `xcrun metal -std=metal4.0` (with runtime MSL fallback and M5+ `MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d` NAX dispatch hooks).
 - **Universal Bank-Conflict-Free `SB_STRIDE = 17` Shared `half2` Activation Cache (`gemv_l4t.metal`, `gemv_kq.metal`, `gemv_iq3.metal`)**:
   - `threadgroup half2 sh_af[128 * 17]` (`gcd(17, 32) == 1`, `< 10.7 KiB` SLM -> **3 staggered WGs/core** on M4) supports arbitrary `K` (including `ffn_down` `K = 9,216`) and `M = 1..8`, reaching **`96.2 GB/s` (`99.8%` of M4's physical `96.4 GB/s` streaming ceiling)** end-to-end on `Qwen3.5-4B-IQ4_XS`.
 - **Decode Graph Fusion (`508 -> 436` dispatches/token)**:

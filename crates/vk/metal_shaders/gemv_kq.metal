@@ -77,12 +77,11 @@ kernel void main0(
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
     constexpr uint TILE_K    = (M == 1u) ? 16u : ((M == 2u) ? 8u : ((M <= 4u) ? 4u : 2u));
-    #if SPEC_0 == 5u
-    threadgroup half2 u4_pair_tab[256];
-    u4_pair_tab[tid] = half2(half(tid & 15u), half((tid >> 4u) & 15u));
-    #endif
     threadgroup half2 sh_af[128u * SB_STRIDE];
     threadgroup float sh_sa[128];
+    #if SPEC_0 == 5u || SPEC_0 == 6u
+    threadgroup float sh_sum[128];
+    #endif
 #else
     (void)tid;
 #endif
@@ -141,6 +140,19 @@ kernel void main0(
             sh_sa[tid] = asc[m_s * ABs + k_tile * 8u + s_i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        #if SPEC_0 == 5u || SPEC_0 == 6u
+        for (uint sb_i = tid; sb_i < M * sc_per_m; sb_i += tgsz.x) {
+            uint base_a = sb_i * SB_STRIDE;
+            float s32 = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 16u; ++j) {
+                half2 hv = sh_af[base_a + j];
+                s32 += float(hv.x) + float(hv.y);
+            }
+            sh_sum[sb_i] = s32;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #endif
 
         if (row_valid) {
             for (uint lb_off = 0u; lb_off < tile_blks; lb_off += 2u) {
@@ -164,14 +176,13 @@ kernel void main0(
                         mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
                         mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
                     }
-                    float dl_lo = d * float(sc_lo), ml_lo = dmin * float(mn_lo);
-                    float dl_hi = d * float(sc_hi), ml_hi = dmin * float(mn_hi);
+                    float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
+                    float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint2 qw  = *reinterpret_cast<device const uint2*>(codes + cbase_u32 + b * 32u + sub16 * 2u);
-                    uint2 qwh = qw >> 4u;
-                    float4 wl0 = float4(half4(u4_pair_tab[(qw.x & 15u) | (((qw.x >> 8u) & 15u) << 4u)], u4_pair_tab[((qw.x >> 16u) & 15u) | (((qw.x >> 24u) & 15u) << 4u)]));
-                    float4 wl1 = float4(half4(u4_pair_tab[(qw.y & 15u) | (((qw.y >> 8u) & 15u) << 4u)], u4_pair_tab[((qw.y >> 16u) & 15u) | (((qw.y >> 24u) & 15u) << 4u)]));
-                    float4 wh0 = float4(half4(u4_pair_tab[(qwh.x & 15u)| (((qwh.x >> 8u)& 15u) << 4u)], u4_pair_tab[((qwh.x >> 16u)& 15u) | (((qwh.x >> 24u)& 15u) << 4u)]));
-                    float4 wh1 = float4(half4(u4_pair_tab[(qwh.y & 15u)| (((qwh.y >> 8u)& 15u) << 4u)], u4_pair_tab[((qwh.y >> 16u)& 15u) | (((qwh.y >> 24u)& 15u) << 4u)]));
+                    float4 wl0 = float4(as_type<uchar4>(qw.x & 0x0F0F0F0Fu));
+                    float4 wl1 = float4(as_type<uchar4>(qw.y & 0x0F0F0F0Fu));
+                    float4 wh0 = float4(as_type<uchar4>((qw.x >> 4u) & 0x0F0F0F0Fu));
+                    float4 wh1 = float4(as_type<uchar4>((qw.y >> 4u) & 0x0F0F0F0Fu));
                     uint sb_lo = pair * 2u, sb_hi = sb_lo + 1u;
                     #pragma unroll
                     for (uint m2 = 0u; m2 < M; ++m2) {
@@ -184,9 +195,8 @@ kernel void main0(
                         float4 ah1 = float4(half4(sh_af[a2_hi + 2u], sh_af[a2_hi + 3u]));
                         float4 pl = fma(wl1, al1, wl0 * al0);
                         float4 ph = fma(wh1, ah1, wh0 * ah0);
-                        float4 sl8 = al0 + al1, sh8 = ah0 + ah1;
-                        acc[m2] = fma(sh_sa[sb_t + sb_lo], dl_lo * ((pl.x + pl.y) + (pl.z + pl.w)) - ml_lo * ((sl8.x + sl8.y) + (sl8.z + sl8.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sb_t + sb_hi], dl_hi * ((ph.x + ph.y) + (ph.z + ph.w)) - ml_hi * ((sh8.x + sh8.y) + (sh8.z + sh8.w)), acc[m2]);
+                        acc[m2] = fma(sh_sa[sb_t + sb_lo], fma(dl_lo, (pl.x + pl.y) + (pl.z + pl.w), -ml_lo * sh_sum[sb_t + sb_lo]), acc[m2]);
+                        acc[m2] = fma(sh_sa[sb_t + sb_hi], fma(dl_hi, (ph.x + ph.y) + (ph.z + ph.w), -ml_hi * sh_sum[sb_t + sb_hi]), acc[m2]);
                     }
                     #elif SPEC_0 == 6u
                     uint4 pv = *reinterpret_cast<device const uint4*>(params + pbase_u32 + b * 4u);
@@ -205,8 +215,8 @@ kernel void main0(
                         mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
                         mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
                     }
-                    float dl_lo = d * float(sc_lo), ml_lo = dmin * float(mn_lo);
-                    float dl_hi = d * float(sc_hi), ml_hi = dmin * float(mn_hi);
+                    float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
+                    float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint sb_lo = pair * 2u, sb_hi = sb_lo + 1u;
                     uint c_u32 = cbase_u32 + b * 40u;
                     uint2 qw = *reinterpret_cast<device const uint2*>(codes + c_u32 + 8u + sub16 * 2u);
@@ -226,39 +236,38 @@ kernel void main0(
                         float4 ah1 = float4(half4(sh_af[a2_hi + 2u], sh_af[a2_hi + 3u]));
                         float4 pl = fma(wl1, al1, wl0 * al0);
                         float4 ph = fma(wh1, ah1, wh0 * ah0);
-                        float4 sl8 = al0 + al1, sh8 = ah0 + ah1;
-                        acc[m2] = fma(sh_sa[sb_t + sb_lo], dl_lo * ((pl.x + pl.y) + (pl.z + pl.w)) - ml_lo * ((sl8.x + sl8.y) + (sl8.z + sl8.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sb_t + sb_hi], dl_hi * ((ph.x + ph.y) + (ph.z + ph.w)) - ml_hi * ((sh8.x + sh8.y) + (sh8.z + sh8.w)), acc[m2]);
+                        acc[m2] = fma(sh_sa[sb_t + sb_lo], fma(dl_lo, (pl.x + pl.y) + (pl.z + pl.w), -ml_lo * sh_sum[sb_t + sb_lo]), acc[m2]);
+                        acc[m2] = fma(sh_sa[sb_t + sb_hi], fma(dl_hi, (ph.x + ph.y) + (ph.z + ph.w), -ml_hi * sh_sum[sb_t + sb_hi]), acc[m2]);
                     }
                     #else
                     uint pb = pbase + b * PB;
-                    float d = h16_at(params, pb + 16u);
-                    uint so = pb + half128 * 8u;
-                    float ds0 = d * pi8f(p8(params, so + 0u + h16));
-                    float ds1 = d * pi8f(p8(params, so + 2u + h16));
-                    float ds2 = d * pi8f(p8(params, so + 4u + h16));
-                    float ds3 = d * pi8f(p8(params, so + 6u + h16));
+                    device const char* ps8 = reinterpret_cast<device const char*>(params) + pb + half128 * 8u + h16;
+                    float d25 = 0.25f * float(*reinterpret_cast<device const half*>(reinterpret_cast<device const uchar*>(params) + pb + 16u));
+                    float ds0 = d25 * float(ps8[0]);
+                    float ds1 = d25 * float(ps8[2]);
+                    float ds2 = d25 * float(ps8[4]);
+                    float ds3 = d25 * float(ps8[6]);
                     uint c_u32 = cbase_u32 + b * 48u;
                     uint ql0 = codes[c_u32 + half128 * 16u + l8];
                     uint ql1 = codes[c_u32 + half128 * 16u + 8u + l8];
                     uint qhw = codes[c_u32 + 32u + half128 * 8u + l8];
-                    float4 w0 = float4(as_type<uchar4>((ql0 & 0x0F0F0F0Fu)        | ((qhw & 0x03030303u) << 4u)));
-                    float4 w1 = float4(as_type<uchar4>((ql1 & 0x0F0F0F0Fu)        | (((qhw >> 2u) & 0x03030303u) << 4u)));
-                    float4 w2 = float4(as_type<uchar4>(((ql0 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 4u) & 0x03030303u) << 4u)));
-                    float4 w3 = float4(as_type<uchar4>(((ql1 >> 4u) & 0x0F0F0F0Fu)| (((qhw >> 6u) & 0x03030303u) << 4u)));
+                    float4 w0 = float4(as_type<char4>((((ql0 & 0x0F0F0F0Fu) << 2u) | ((qhw & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w1 = float4(as_type<char4>((((ql1 & 0x0F0F0F0Fu) << 2u) | (((qhw >> 2u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w2 = float4(as_type<char4>((((ql0 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 4u) & 0x03030303u) << 6u)) ^ 0x80808080u));
+                    float4 w3 = float4(as_type<char4>((((ql1 >> 2u) & 0x3C3C3C3Cu) | (((qhw >> 6u) & 0x03030303u) << 6u)) ^ 0x80808080u));
                     uint sb_base = half128 * 4u;
                     #pragma unroll
                     for (uint m2 = 0u; m2 < M; ++m2) {
                         uint sc_idx = (m2 * tile_blks + tb) * 8u + sb_base;
                         uint a2_0   = sc_idx * SB_STRIDE + l8 * 2u;
-                        float4 a0 = float4(half4(sh_af[a2_0 + 0u],               sh_af[a2_0 + 1u]));
-                        float4 a1 = float4(half4(sh_af[a2_0 + SB_STRIDE + 0u],   sh_af[a2_0 + SB_STRIDE + 1u]));
-                        float4 a2 = float4(half4(sh_af[a2_0 + 2u*SB_STRIDE + 0u],sh_af[a2_0 + 2u*SB_STRIDE + 1u]));
-                        float4 a3 = float4(half4(sh_af[a2_0 + 3u*SB_STRIDE + 0u],sh_af[a2_0 + 3u*SB_STRIDE + 1u]));
-                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, ((w0.x*a0.x + w0.y*a0.y) + (w0.z*a0.z + w0.w*a0.w)) - 32.0f * ((a0.x+a0.y)+(a0.z+a0.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, ((w1.x*a1.x + w1.y*a1.y) + (w1.z*a1.z + w1.w*a1.w)) - 32.0f * ((a1.x+a1.y)+(a1.z+a1.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, ((w2.x*a2.x + w2.y*a2.y) + (w2.z*a2.z + w2.w*a2.w)) - 32.0f * ((a2.x+a2.y)+(a2.z+a2.w)), acc[m2]);
-                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, ((w3.x*a3.x + w3.y*a3.y) + (w3.z*a3.z + w3.w*a3.w)) - 32.0f * ((a3.x+a3.y)+(a3.z+a3.w)), acc[m2]);
+                        float4 a0 = float4(half4(sh_af[a2_0 + 0u],                sh_af[a2_0 + 1u]));
+                        float4 a1 = float4(half4(sh_af[a2_0 + SB_STRIDE + 0u],    sh_af[a2_0 + SB_STRIDE + 1u]));
+                        float4 a2 = float4(half4(sh_af[a2_0 + 2u*SB_STRIDE + 0u], sh_af[a2_0 + 2u*SB_STRIDE + 1u]));
+                        float4 a3 = float4(half4(sh_af[a2_0 + 3u*SB_STRIDE + 0u], sh_af[a2_0 + 3u*SB_STRIDE + 1u]));
+                        acc[m2] = fma(sh_sa[sc_idx + 0u] * ds0, dot(w0, a0), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 1u] * ds1, dot(w1, a1), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 2u] * ds2, dot(w2, a2), acc[m2]);
+                        acc[m2] = fma(sh_sa[sc_idx + 3u] * ds3, dot(w3, a3), acc[m2]);
                     }
                     #endif
                 }
