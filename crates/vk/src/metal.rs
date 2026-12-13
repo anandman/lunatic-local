@@ -547,6 +547,17 @@ impl Gpu {
         // slice into 256 MiB page-aligned windows so `ds4`-style decayed-hotness residency pinning keeps
         // 99% of `recommendedMaxWorkingSetSize` wired instead of dropping the whole set!
         let total_aligned_len = (mmap_bytes.len() as u64).next_multiple_of(ps);
+        if total_aligned_len < (4u64 << 20)
+            && std::env::var("LUNATIC_FORCE_NOCOPY").ok().as_deref() != Some("1")
+        {
+            let b = self.alloc(sub_len)?;
+            let s = sub_off as usize;
+            let e = (s + sub_len as usize).min(mmap_bytes.len());
+            if e > s {
+                self.write_buf(&b, &mmap_bytes[s..e])?;
+            }
+            return Ok(b);
+        }
         let max_buf_aligned = (self.info.max_buf_len.max(ps)) & !(ps - 1);
         let ws_thresh = (self.info.recommended_ws / 4).saturating_mul(3);
         let win_target = if ws_thresh > 0 && total_aligned_len > ws_thresh {

@@ -249,6 +249,31 @@ kernel void main0(
         uint n = pc.a0, hc = pc.a1;
         uint base = (tok_m * hc + s) * n;
         uint wbase = s * n;
+        uint n_grp = n >> 5u;
+        uint g_base = (tok_m * hc + s) * n_grp;
+        if (n == 2048u) {
+            float rv[8];
+            float ss = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) {
+                float v = b0f[base + (warp + k * 8u) * 32u + lane];
+                rv[k] = v;
+                ss = fma(v, v, ss);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0u) sm0[warp] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sc = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) * (1.0f / 2048.0f) + pc.f0);
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) {
+                uint g = warp + k * 8u;
+                uint i = g * 32u + lane;
+                float y = rv[k] * sc * b1f[wbase + i];
+                b2f[base + i] = y;
+                warp_quant_store(y, lane, g_base + g, g_base + g, b3i, b4f);
+            }
+            return;
+        }
         float ss = 0.0f;
         for (uint i = t; i < n; i += 256u) {
             float v = b0f[base + i];
@@ -259,8 +284,6 @@ kernel void main0(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot = (sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7]);
         float sc = rsqrt(tot / float(n) + pc.f0);
-        uint n_grp = n >> 5u;
-        uint g_base = (tok_m * hc + s) * n_grp;
         for (uint g = warp; g < n_grp; g += 8u) {
             uint i = g * 32u + lane;
             float y = b0f[base + i] * sc * b1f[wbase + i];
@@ -716,6 +739,33 @@ kernel void main0(
         uint sbase = tok_m * n;
         uint wbase = s * n;
         float iw = b2f[tok_m * hc + s];
+        uint n_grp = n >> 5u;
+        uint g_base = (tok_m * hc + s) * n_grp;
+        if (n == 2048u) {
+            float rv[8];
+            float ss = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) {
+                uint i = (warp + k * 8u) * 32u + lane;
+                float v = fma(b1f[sbase + i], iw, b0f[base + i]);
+                b0f[base + i] = v;
+                rv[k] = v;
+                ss = fma(v, v, ss);
+            }
+            ss = simd_sum(ss);
+            if (lane == 0u) sm0[warp] = ss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sc = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) * (1.0f / 2048.0f) + pc.f0);
+            #pragma unroll
+            for (uint k = 0u; k < 8u; ++k) {
+                uint g = warp + k * 8u;
+                uint i = g * 32u + lane;
+                float y = rv[k] * sc * b3f[wbase + i];
+                b4f[base + i] = y;
+                warp_quant_store(y, lane, g_base + g, g_base + g, b5i, b6f);
+            }
+            return;
+        }
         float ss = 0.0f;
         for (uint i = t; i < n; i += 256u) {
             float v = fma(b1f[sbase + i], iw, b0f[base + i]);
@@ -726,8 +776,6 @@ kernel void main0(
         if (lane == 0u) sm0[warp] = ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float sc = rsqrt(((sm0[0]+sm0[1]) + (sm0[2]+sm0[3]) + (sm0[4]+sm0[5]) + (sm0[6]+sm0[7])) / float(n) + pc.f0);
-        uint n_grp = n >> 5u;
-        uint g_base = (tok_m * hc + s) * n_grp;
         for (uint g = warp; g < n_grp; g += 8u) {
             uint i = g * 32u + lane;
             float y = b0f[base + i] * sc * b3f[wbase + i];

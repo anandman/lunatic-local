@@ -141,6 +141,7 @@ fn apple_silicon_metal_shader_manifest_is_valid() {
         "qwen4_mm",
         "qwen4_moe_mm",
         "qwen4_ops",
+        "qwen4_pf_ops",
         "qwen4_qsa",
         "qwen4_qsa_dec_xmx",
         "qwen4_qsa_fa",
@@ -246,7 +247,9 @@ fn metal4_zero_copy_sidecar_and_bandwidth_benchmarks() {
 
     // Assert pointer-exact zero-copy (`buf.ptr == sc.codes(e).as_ptr()`)!
     let e0 = sc.tensor("t_iq4xs").unwrap();
+    unsafe { std::env::set_var("LUNATIC_FORCE_NOCOPY", "1") };
     let zc_buf = kernels::upload_sidecar_stream(&gpu, &sc, e0.codes_off, sc.codes(e0)).unwrap();
+    unsafe { std::env::remove_var("LUNATIC_FORCE_NOCOPY") };
     assert_eq!(
         zc_buf.ptr as *const u8,
         sc.codes(e0).as_ptr(),

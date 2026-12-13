@@ -619,6 +619,7 @@ extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
     if (!buf) return;
     @autoreleasepool {
         if (dev && buf->owns_residency && buf->buf) {
+            std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
             std::lock_guard<std::mutex> lk(dev->mu);
             if (buf->is_evictable_import) {
                 if (buf->in_residency) {
@@ -1001,6 +1002,8 @@ static int execute_steps_locked(
                                    toBuffer:st.dst_buf
                           destinationOffset:(NSUInteger)st.dst_off
                                        size:(NSUInteger)st.size];
+                        cur_pso = nil;
+                        std::memset(cur_addr, 0, sizeof(cur_addr));
                     }
                 } else if (st.kind == LMTL_OP_FILL) {
                     if (st.size > 0) {
@@ -1008,6 +1011,8 @@ static int execute_steps_locked(
                             [enc fillBuffer:st.dst_buf
                                       range:NSMakeRange((NSUInteger)st.dst_off, (NSUInteger)st.size)
                                       value:fill_byte];
+                            cur_pso = nil;
+                            std::memset(cur_addr, 0, sizeof(cur_addr));
                         } else {
                             if (dev->fill_pso != cur_pso) {
                                 [enc setComputePipelineState:dev->fill_pso];
@@ -1380,6 +1385,7 @@ extern "C" void lmtl_recorded_destroy(LmtlDevice* dev, LmtlRecorded* rec) {
     if (!rec) return;
     @autoreleasepool {
         if (dev) {
+            std::lock_guard<std::mutex> glk(g_mtl_gpu_mu);
             std::lock_guard<std::mutex> lk(dev->mu);
             if (rec->push_mtl_buf) unregister_residency(dev, rec->push_mtl_buf);
             if (rec->icb) unregister_residency_alloc(dev, (id<MTLAllocation>)rec->icb);

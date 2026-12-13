@@ -15,7 +15,7 @@ const PF_SPLIT_K: u32 = 4;
 const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
-const PF_MOE_16_THRESH: usize = 320;
+const PF_MOE_16_THRESH: usize = 64;
 const PF_MOE_64_THRESH: usize = 768;
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {

@@ -415,8 +415,11 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt()).max(1e-20)
 }
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match Gpu::new() {
         Ok(g) if g.subgroup.1 >= 32 => g,
         _ => return Ok(()),
@@ -677,6 +680,7 @@ fn split_streams(canon: quant::Canonical, raw: &[u8]) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use kernels::inkling::*;
     use kernels::qwen4::*;
     use quant::Canonical::*;
@@ -825,6 +829,7 @@ fn all_21_qwen4_formats_kernel_parity_against_cpu_dequant() -> Result<()> {
 
 #[test]
 fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use quant::Canonical::*;
     let gpu = match Gpu::new() {
         Ok(g) if g.subgroup.1 >= 32 => g,
@@ -1207,6 +1212,7 @@ fn build_toy_dflash2_gguf(dir: &Path) -> Result<std::path::PathBuf> {
 
 #[test]
 fn qwen4_dflash2_replay_ssm_burst_edit_and_rejection_sampling_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use model::sample::SampleCfg;
 
     let gpu = match Gpu::new() {
@@ -1894,6 +1900,7 @@ fn bench_qwen4_35b_shapes_before_vs_after_on_m4() -> Result<()> {
 
 #[test]
 fn qwen4_issue15_reset_state_after_truncated_generation_and_batch8_mtp_prefix_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match Gpu::new() {
         Ok(g) if g.subgroup.1 >= 32 => g,
         _ => return Ok(()),
@@ -2006,6 +2013,7 @@ fn qwen4_issue15_reset_state_after_truncated_generation_and_batch8_mtp_prefix_pa
 
 #[test]
 fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use model::qwen4::{default_ple_path, PleTable};
     use model::sample::SampleCfg;
     use quant::Canonical::*;
@@ -2410,9 +2418,10 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
     // 7. Direct bit-exact draft-token & KV parity between batched M=2 `cmd_mtp_acc_and_draft` and sequential
     //    2x M=1 `[kv_only(d0) + draft(bonus)]` under high-acceptance `T = 2.5` MTP-only rejection sampling!
     let scfg_hi = SampleCfg { temp: 2.5, top_p: 1.0, top_k: 0, min_p: 0.0 };
-    eng.reset_state(&gpu)?;
+    drop(eng);
+    let mut eng_bat = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 8, None, true)?;
     let mut hi_batched = Vec::new();
-    let st_hi_b = eng.generate_stream_spec(
+    let st_hi_b = eng_bat.generate_stream_spec(
         &gpu,
         Some(&sc),
         &sparse_prompt[..16],
@@ -2426,6 +2435,7 @@ fn swift_qwen4_gsq_rco_standalone_engram_strata_mtp_burst_and_sparse_qsa_parity(
             true
         },
     )?;
+    drop(eng_bat);
     assert!(
         st_hi_b.accepted >= 1,
         "expected >= 1 accepted k=1 MTP rounds at T=2.5 to exercise cmd_mtp_acc_and_draft, got {}",

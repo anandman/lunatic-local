@@ -396,9 +396,14 @@ impl DenseW {
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {
                 let d = &keep[qctx.i_dummy];
-                // Include `rows == 260` (`hc_low_rank=256 + hc_mult=4` in Qwen4 `w_hc_down`, K=8192)
-                // so all 82 Hyper-Connection down-projections launch 260 1-row WGs (zero 33-WG tail waste on 10c M4!).
-                let one_row = self.rows <= 264 && self.k >= 1024;
+                // For M >= 4 on Apple Silicon, `one_row = false` on `rows >= 128` (`w_router` 256x2048,
+                // `output_hc_down` 256x8192, `indexer.k_proj` 128x2048) caches activations in 8 KiB `sh_x`
+                // across 8 rows/WG (8x less activation DRAM traffic and zero 256-thread barrier per row!).
+                let one_row = if cfg!(target_os = "macos") && m >= 4 {
+                    self.rows < 128 && self.k >= 1024
+                } else {
+                    self.rows <= 264 && self.k >= 1024
+                };
                 let is_f16 = u32::from(self.canon == Canonical::F16);
                 let p = pipe_q4_op(gpu, Q4_OP_GEMV_BF16, m, &keep[self.ci], &keep[x_f32], &keep[out], d, d, d)?;
                 let push = q4_op_push(Q4_OP_GEMV_BF16, self.rows, self.k, one_row as u32, is_f16, 0, 0.0, 0.0);
@@ -700,8 +705,6 @@ pub struct Qwen4Gpu {
     pub last_prefix_hit: usize,
     pub dflash2: Option<Qwen4DFlash2Gpu>,
     spec_gov: SpecGovernor,
-    pipes: Vec<Pipe>,
-    keep: Vec<Buf>,
     steps_m1: Vec<Q4Step>,
     steps_batch: Option<Vec<Q4Step>>,
     cmd_m1: RecordedCmd,
@@ -724,6 +727,8 @@ pub struct Qwen4Gpu {
     /// Pre-recorded GPU-to-GPU 32 KiB copy from `i_mtp_hc_out` -> `i_mtp_h_in` for chained drafting.
     cmd_copy_mtp_chain: Option<RecordedCmd>,
     prefill: Option<Qwen4Prefill>,
+    pipes: Vec<Pipe>,
+    keep: Vec<Buf>,
     n_state_slots: usize,
     live_slot: usize,
     n_qsa_total: usize,
