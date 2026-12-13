@@ -444,8 +444,49 @@ void main() {
         uint total = pc.a0;
         uint ne = pc.a1;
         uint bn = pc.a2;
-        // Deterministic lock-free per-expert counting sort (thread `t` owns expert `e = t, t + 256, ...`):
-        // zero shared-memory atomic contention, 100% bit-exact slot ordering, and ascending token order per expert tile!
+        if (ne <= 256u) {
+            // Fast 256-thread parallel LDS atomic histogram + prefix scan + scatter (O(total / 256) steps!).
+            sm_hist[t] = 0u;
+            barrier();
+            for (uint s = t; s < total; s += 256u) {
+                uint e = b0u.u[s];
+                if (e < ne) { atomicAdd(sm_hist[e], 1u); }
+            }
+            barrier();
+            if (t == 0u) {
+                uint run = 0u;
+                uint n_tiles = 0u;
+                for (uint e = 0u; e < ne; ++e) {
+                    uint cnt = sm_hist[e];
+                    sm_off[e] = run;
+                    uint rem = cnt;
+                    uint pos = run;
+                    while (rem > 0u) {
+                        uint c = min(rem, bn);
+                        uint tb = 1u + n_tiles * 3u;
+                        b3u.u[tb] = e;
+                        b3u.u[tb + 1u] = pos;
+                        b3u.u[tb + 2u] = c;
+                        n_tiles += 1u;
+                        pos += c;
+                        rem -= c;
+                    }
+                    run += cnt;
+                }
+                b3u.u[0] = n_tiles;
+            }
+            barrier();
+            for (uint s = t; s < total; s += 256u) {
+                uint e = b0u.u[s];
+                if (e < ne) {
+                    uint cur = atomicAdd(sm_off[e], 1u);
+                    b1u.u[cur] = s;
+                    b2u.u[pc.a3 + s] = cur;
+                }
+            }
+            return;
+        }
+        // Fallback for ne > 256: deterministic per-expert counting sort.
         for (uint e = t; e < ne; e += 256u) {
             uint cnt = 0u;
             for (uint s = 0u; s < total; ++s) {
@@ -593,7 +634,49 @@ void main() {
             return;
         }
         // Fused next-layer HC_NORM_F16: compute updated res_hc[0..hc] + per-stream RMS + write xn_f16 (b7u)!
+        // Hoist `s0..s7` when `k_exp == 8` and register-cache `rv0..rv3[4]` when `n <= 2048` (1x res_hc DRAM read instead of 2x!).
         float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0;
+        if (n <= 2048u && k_exp == 8u) {
+            uint s0 = b4u.u[inv_base + 0u], s1 = b4u.u[inv_base + 1u], s2 = b4u.u[inv_base + 2u], s3 = b4u.u[inv_base + 3u];
+            uint s4 = b4u.u[inv_base + 4u], s5 = b4u.u[inv_base + 5u], s6 = b4u.u[inv_base + 6u], s7 = b4u.u[inv_base + 7u];
+            vec2 rv0[4], rv1[4], rv2[4], rv3[4];
+            for (uint it = 0u; it < 4u; ++it) {
+                uint p = t + it * 256u;
+                if (p < n2) {
+                    vec2 acc = vec2(b1f.f[cbase + p * 2u], b1f.f[cbase + p * 2u + 1u]) * sh_g;
+                    acc += unpackHalf2x16(b0u.u[s0 * n2 + p]) + unpackHalf2x16(b0u.u[s1 * n2 + p]);
+                    acc += unpackHalf2x16(b0u.u[s2 * n2 + p]) + unpackHalf2x16(b0u.u[s3 * n2 + p]);
+                    acc += unpackHalf2x16(b0u.u[s4 * n2 + p]) + unpackHalf2x16(b0u.u[s5 * n2 + p]);
+                    acc += unpackHalf2x16(b0u.u[s6 * n2 + p]) + unpackHalf2x16(b0u.u[s7 * n2 + p]);
+                    uint i0 = rbase + p * 2u;
+                    vec2 v0 = vec2(b5f.f[i0], b5f.f[i0 + 1u]) + acc * iw0;
+                    b5f.f[i0] = v0.x; b5f.f[i0 + 1u] = v0.y; ss0 += dot(v0, v0); rv0[it] = v0;
+                    if (hc > 1u) { vec2 v1 = vec2(b5f.f[i0 + n],      b5f.f[i0 + n + 1u])      + acc * iw1; b5f.f[i0 + n]      = v1.x; b5f.f[i0 + n + 1u]      = v1.y; ss1 += dot(v1, v1); rv1[it] = v1; }
+                    if (hc > 2u) { vec2 v2 = vec2(b5f.f[i0 + 2u * n], b5f.f[i0 + 2u * n + 1u]) + acc * iw2; b5f.f[i0 + 2u * n] = v2.x; b5f.f[i0 + 2u * n + 1u] = v2.y; ss2 += dot(v2, v2); rv2[it] = v2; }
+                    if (hc > 3u) { vec2 v3 = vec2(b5f.f[i0 + 3u * n], b5f.f[i0 + 3u * n + 1u]) + acc * iw3; b5f.f[i0 + 3u * n] = v3.x; b5f.f[i0 + 3u * n + 1u] = v3.y; ss3 += dot(v3, v3); rv3[it] = v3; }
+                }
+            }
+            ss0 = warp_sum(ss0); ss1 = warp_sum(ss1); ss2 = warp_sum(ss2); ss3 = warp_sum(ss3);
+            if (lane == 0u) { sm0[warp] = ss0; sm1[warp] = ss1; sm2[warp] = ss2; sm3[warp] = ss3; }
+            barrier();
+            float inv_n = 1.0 / float(n);
+            float sc0 = inversesqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) * inv_n + pc.f0);
+            float sc1 = inversesqrt((sm1[0]+sm1[1]+sm1[2]+sm1[3]+sm1[4]+sm1[5]+sm1[6]+sm1[7]) * inv_n + pc.f0);
+            float sc2 = inversesqrt((sm2[0]+sm2[1]+sm2[2]+sm2[3]+sm2[4]+sm2[5]+sm2[6]+sm2[7]) * inv_n + pc.f0);
+            float sc3 = inversesqrt((sm3[0]+sm3[1]+sm3[2]+sm3[3]+sm3[4]+sm3[5]+sm3[6]+sm3[7]) * inv_n + pc.f0);
+            uint obase = tok * hc * n2;
+            for (uint it = 0u; it < 4u; ++it) {
+                uint p = t + it * 256u;
+                if (p < n2) {
+                    uint w0 = p * 2u;
+                    b7u.u[obase + p] = packHalf2x16(rv0[it] * sc0 * vec2(b6f.f[w0], b6f.f[w0 + 1u]));
+                    if (hc > 1u) { b7u.u[obase + n2 + p]      = packHalf2x16(rv1[it] * sc1 * vec2(b6f.f[n + w0],      b6f.f[n + w0 + 1u])); }
+                    if (hc > 2u) { b7u.u[obase + 2u * n2 + p] = packHalf2x16(rv2[it] * sc2 * vec2(b6f.f[2u * n + w0], b6f.f[2u * n + w0 + 1u])); }
+                    if (hc > 3u) { b7u.u[obase + 3u * n2 + p] = packHalf2x16(rv3[it] * sc3 * vec2(b6f.f[3u * n + w0], b6f.f[3u * n + w0 + 1u])); }
+                }
+            }
+            return;
+        }
         for (uint p = t; p < n2; p += 256u) {
             vec2 acc = vec2(b1f.f[cbase + p * 2u], b1f.f[cbase + p * 2u + 1u]) * sh_g;
             for (uint k = 0u; k < k_exp; ++k) {

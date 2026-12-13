@@ -16,6 +16,7 @@ layout(binding = 0) readonly buffer Qkv   { float f[]; } qkv;
 layout(binding = 0) readonly buffer Qkv4  { vec4 v4[]; } qkv4;
 layout(binding = 1) readonly buffer Gb    { float gb[]; };
 layout(binding = 2) buffer St4            { vec4 v4[]; } st4;
+layout(binding = 2) buffer StH4           { uvec2 h4[]; } sth4;
 layout(binding = 3) writeonly buffer Ou   { float o[]; };
 layout(binding = 4) readonly buffer Fr    { uint u[]; } fr;
 
@@ -48,6 +49,7 @@ void main() {
     uint key_dim = pc.n_k_heads * s;
     uint val_dim = pc.n_v_heads * s;
     uint head_base4 = (pc.block * pc.n_v_heads + h) * s * s4;
+    bool st_f16 = (pc.snap_stride & 0x80000000u) != 0u;
     uint snap_stride4 = (pc.snap_stride & 0x7FFFFFFFu) >> 2u;
     float scale = inversesqrt(float(s));
 
@@ -88,7 +90,13 @@ void main() {
         uint j = j_start + r;
         uint r_off4 = head_base4 + j * s4 + lane;
         uint src_idx = src_slot * snap_stride4 + r_off4;
-        vec4 st = st4.v4[src_idx];
+        vec4 st;
+        if (st_f16) {
+            uvec2 p = sth4.h4[src_idx];
+            st = vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+        } else {
+            st = st4.v4[src_idx];
+        }
 
         for (uint m = 0u; m < BATCH_M; ++m) {
             if (m < m_lim) {
@@ -98,16 +106,32 @@ void main() {
                 st += k_m[m] * dl;
                 if (!ro_verify && !replay_commit) {
                     uint dst_slot = (BATCH_M == 1u) ? src_slot : ((src_slot + m + 1u) % n_slots);
-                    st4.v4[dst_slot * snap_stride4 + r_off4] = st;
+                    uint dst_idx = dst_slot * snap_stride4 + r_off4;
+                    if (st_f16) {
+                        vec4 sc = clamp(st, vec4(-65504.0), vec4(65504.0));
+                        sth4.h4[dst_idx] = uvec2(packHalf2x16(sc.xy), packHalf2x16(sc.zw));
+                    } else {
+                        st4.v4[dst_idx] = st;
+                    }
                 }
                 if (!state_only) {
                     float dq = warp_sum(dot(st, q_m[m]));
                     if (lane == 0u) { o[m * val_dim + h * s + j] = dq * scale; }
                 }
+                if (st_f16) {
+                    // Match M=1 per-token FP16 state rounding across multi-token verify & replay!
+                    vec4 sc = clamp(st, vec4(-65504.0), vec4(65504.0));
+                    st = vec4(unpackHalf2x16(packHalf2x16(sc.xy)), unpackHalf2x16(packHalf2x16(sc.zw)));
+                }
             }
         }
         if (replay_commit) {
-            st4.v4[src_idx] = st;
+            if (st_f16) {
+                vec4 sc = clamp(st, vec4(-65504.0), vec4(65504.0));
+                sth4.h4[src_idx] = uvec2(packHalf2x16(sc.xy), packHalf2x16(sc.zw));
+            } else {
+                st4.v4[src_idx] = st;
+            }
         }
     }
 }

@@ -452,13 +452,75 @@ void main() {
         return;
     }
 
-    // ---- OP 6: FULL_LOGITS — exact full-vocab Q6KP GEMV (`M = 1..4`) for eval_logits / sampling! ----
+    // ---- OP 6: FULL_LOGITS — exact full-vocab single-pass batched Q6KP GEMV (`M = 1..8`)! ----
+    // Reads `hi4 + lo2 + params` ONCE per row and dots against all `BATCH_M` tokens in registers!
     // Dispatch: (ceil(n_rows / 4), 1, 1)
     if (SPEC_OP == 6u) {
         uint row = gl_WorkGroupID.x * 4u + wid;
         if (row >= pc.n_rows) { return; }
+        uint nb = pc.k >> 8u;
+        uint n_sub16 = nb * 16u;
+        uint hi_base = row * nb * 32u;
+        uint lo_base = pc.lo2_off_u32 + row * nb * 16u;
+        uint p_base  = row * nb * 18u;
+        uint x_stride = pc.k >> 2u;
+        uint xm_stride = n_sub16 * 4u;
+
+        uint p = lane & 7u;   // 0..7 -> 2 subblocks of 16
+        uint b0 = lane >> 3u; // 0..3
+        float acc[BATCH_M];
+        for (uint t = 0u; t < BATCH_M; ++t) { acc[t] = 0.0; }
+
+        for (uint blk = b0; blk < nb; blk += 4u) {
+            uint pb = p_base + blk * 18u;
+            float dt = h16_p(pb + 16u);
+            uint s0 = p * 2u;
+            uint s1 = s0 + 1u;
+            float dw0 = dt * pi8f(p8(pb + s0));
+            float dw1 = dt * pi8f(p8(pb + s1));
+
+            uint ho = hi_base + blk * 32u + p * 4u;
+            uint lo = lo_base + blk * 16u + p * 2u;
+            uint hx = b0u.u[ho + 0u], hy = b0u.u[ho + 1u], hz = b0u.u[ho + 2u], hw = b0u.u[ho + 3u];
+            uint lx = b0u.u[lo + 0u], ly = b0u.u[lo + 1u];
+
+            int w00 = sub32_4(((hx & 0x0F0F0F0Fu) << 2u) | (lx & 0x03030303u));
+            int w01 = sub32_4(((hy & 0x0F0F0F0Fu) << 2u) | ((lx >> 2u) & 0x03030303u));
+            int w02 = sub32_4((((hx >> 4u) & 0x0F0F0F0Fu) << 2u) | ((lx >> 4u) & 0x03030303u));
+            int w03 = sub32_4((((hy >> 4u) & 0x0F0F0F0Fu) << 2u) | ((lx >> 6u) & 0x03030303u));
+            int w10 = sub32_4(((hz & 0x0F0F0F0Fu) << 2u) | (ly & 0x03030303u));
+            int w11 = sub32_4(((hw & 0x0F0F0F0Fu) << 2u) | ((ly >> 2u) & 0x03030303u));
+            int w12 = sub32_4((((hz >> 4u) & 0x0F0F0F0Fu) << 2u) | ((ly >> 4u) & 0x03030303u));
+            int w13 = sub32_4((((hw >> 4u) & 0x0F0F0F0Fu) << 2u) | ((ly >> 6u) & 0x03030303u));
+
+            uint g0 = blk * 16u + s0;
+            uint g1 = g0 + 1u;
+            uint g0_4 = g0 * 4u;
+            uint g1_4 = g1 * 4u;
+
+            for (uint t = 0u; t < BATCH_M; ++t) {
+                uint x0o = t * x_stride + g0_4;
+                uint x1o = t * x_stride + g1_4;
+                uint xm_base = t * xm_stride;
+                float dx0 = b4f.f[xm_base + g0_4];
+                float dx1 = b4f.f[xm_base + g1_4];
+
+                int id0 = dotPacked4x8EXT(w00, b2i.i[x0o + 0u]);
+                id0    += dotPacked4x8EXT(w01, b2i.i[x0o + 1u]);
+                id0    += dotPacked4x8EXT(w02, b2i.i[x0o + 2u]);
+                id0    += dotPacked4x8EXT(w03, b2i.i[x0o + 3u]);
+
+                int id1 = dotPacked4x8EXT(w10, b2i.i[x1o + 0u]);
+                id1    += dotPacked4x8EXT(w11, b2i.i[x1o + 1u]);
+                id1    += dotPacked4x8EXT(w12, b2i.i[x1o + 2u]);
+                id1    += dotPacked4x8EXT(w13, b2i.i[x1o + 3u]);
+
+                acc[t] = fma(dw0 * dx0, float(id0), acc[t]);
+                acc[t] = fma(dw1 * dx1, float(id1), acc[t]);
+            }
+        }
         for (uint t = 0u; t < BATCH_M; ++t) {
-            float v = q6kp_warp_exact_dot(t, row, lane);
+            float v = warp_sum(acc[t]);
             if (lane == 0u) {
                 b7f.f[t * pc.n_rows + row] = v;
             }

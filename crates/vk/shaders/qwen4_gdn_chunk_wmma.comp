@@ -21,6 +21,7 @@ layout(binding = 0) readonly buffer Qkv  { float f[]; } qkv;
 layout(binding = 0) readonly buffer QkvU { uint  u[]; } qkvu;
 layout(binding = 1) readonly buffer Gb  { float f[]; } gb;
 layout(binding = 2) buffer St           { float f[]; } st;
+layout(binding = 2) buffer StU          { uint  u[]; } stu;
 layout(binding = 3) writeonly buffer Ou { float f[]; } ou;
 layout(binding = 4) readonly buffer Fr  { uint  u[]; } fr;
 
@@ -80,13 +81,25 @@ void main() {
     if (N == 0u) { return; }
 
     uint live_slot = fr.u[1];
-    uint st_base = live_slot * pc.snap_stride + (pc.block * pc.n_v_heads + h) * D * D + v0 * D;
+    bool st_f16 = (pc.snap_stride & 0x80000000u) != 0u;
+    uint snap_stride = pc.snap_stride & 0x7FFFFFFFu;
+    uint st_base = live_slot * snap_stride + (pc.block * pc.n_v_heads + h) * D * D + v0 * D;
 
     // 8 subgroups tile D=128 (16 cols/sg); each subgroup holds 4 x 16 = 64 rows of V!
     uint st_i0 = sg * 16u;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_reg[4];
-    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-        coopMatLoad(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+    if (st_f16) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                uint idx = st_base + (r * 16u + row_half + 2u * e) * D + st_i0 + col_id;
+                vec2 p = unpackHalf2x16(stu.u[idx >> 1u]);
+                s_reg[r][e] = ((idx & 1u) == 0u) ? p.x : p.y;
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            coopMatLoad(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+        }
     }
 
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma;
@@ -319,7 +332,20 @@ void main() {
         barrier();
     }
 
-    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-        coopMatStore(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+    if (st_f16) {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                float v0_s = clamp(s_reg[r][e], -65504.0, 65504.0);
+                float v1_s = subgroupShuffleXor(v0_s, 1u);
+                if ((col_id & 1u) == 0u) {
+                    uint idx = st_base + (r * 16u + row_half + 2u * e) * D + st_i0 + col_id;
+                    stu.u[idx >> 1u] = packHalf2x16(vec2(v0_s, v1_s));
+                }
+            }
+        }
+    } else {
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+            coopMatStore(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+        }
     }
 }

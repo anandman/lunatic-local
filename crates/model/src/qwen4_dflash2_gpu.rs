@@ -222,36 +222,20 @@ fn mm_fmt_df2(c: Canonical) -> Result<u32> {
         Canonical::F32 => Q4_MM_F32,
         Canonical::Nvfp4 => Q4_MM_NVFP4,
         Canonical::Iq4Xs => Q4_MM_IQ4XS,
-        #[cfg(target_os = "macos")]
         Canonical::Iq2S => Q4_MM_IQ2S,
-        #[cfg(target_os = "macos")]
         Canonical::Iq3Xxs => Q4_MM_IQ3XXS,
-        #[cfg(target_os = "macos")]
         Canonical::Iq3S => Q4_MM_IQ3S,
-        #[cfg(target_os = "macos")]
         Canonical::Q2K => Q4_MM_Q2K,
-        #[cfg(target_os = "macos")]
         Canonical::Q3K => Q4_MM_Q3K,
-        #[cfg(target_os = "macos")]
         Canonical::Iq2Xs => Q4_MM_IQ2XS,
-        #[cfg(target_os = "macos")]
         Canonical::Iq2Xxs => Q4_MM_IQ2XXS,
-        #[cfg(target_os = "macos")]
         Canonical::Iq1S => Q4_MM_IQ1S,
-        #[cfg(target_os = "macos")]
         Canonical::Iq1M => Q4_MM_IQ1M,
-        #[cfg(target_os = "macos")]
         Canonical::Q4_0 => Q4_MM_Q4_0,
-        #[cfg(target_os = "macos")]
         Canonical::Q4_1 => Q4_MM_Q4_1,
-        #[cfg(target_os = "macos")]
         Canonical::Q5_0 => Q4_MM_Q5_0,
-        #[cfg(target_os = "macos")]
         Canonical::Q5_1 => Q4_MM_Q5_1,
-        #[cfg(target_os = "macos")]
         Canonical::Iq4Nl => Q4_MM_IQ4NL,
-        #[cfg(not(target_os = "macos"))]
-        other => anyhow::bail!("DFlash2 qwen4_mm unsupported quant {other:?}"),
     })
 }
 

@@ -1,10 +1,10 @@
 #version 450
-// Q8_0 decode/verify GEMV via dp4a (64-bit ivec2 weight/act loads, explicit scalar accumulators).
+// Q8_0 decode/verify GEMV via dp4a (128-bit ivec4 weight/act loads, 2 lanes/block, explicit scalar accumulators).
 // Sidecar Q8 layout:
-//   codes  : n_blocks * 32 B per row (4 ivec2s per 32-weight block)
+//   codes  : n_blocks * 32 B per row (2 ivec4s per 32-weight block)
 //   params : n_blocks * 2 B per row (f16 scale per block, 2 per u32)
 // Spec consts:
-//   M (id=0): batch size (1..=4 scalar fast path; >4 array fallback)
+//   M (id=0): batch size (1..=4 scalar fast path; >4 array fallback, supports M<=8 with ONE_ROW)
 //   ONE_ROW (id=1): 0 = 8 rows/WG (1 warp/row, dispatch ceil(n_rows/8))
 //                   1 = 1 row/WG (8 warps/row cooperating on K, dispatch n_rows) — 8x occupancy for small n_rows!
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -15,9 +15,9 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint M = 1;
 layout(constant_id = 1) const uint ONE_ROW = 0;
 
-layout(binding = 0) readonly buffer Cd { ivec2 codes[]; } c;
+layout(binding = 0) readonly buffer Cd { ivec4 codes[]; } c;
 layout(binding = 1) readonly buffer Pr { uint params[]; } p;
-layout(binding = 2) readonly buffer A  { ivec2 a[]; } act;
+layout(binding = 2) readonly buffer A  { ivec4 a[]; } act;
 layout(binding = 3) readonly buffer S  { float s[]; } asc;
 layout(binding = 4) buffer O { float outv[]; } o;
 
@@ -31,10 +31,18 @@ shared float sm0[8];
 shared float sm1[8];
 shared float sm2[8];
 shared float sm3[8];
+shared float sm_m[8][8];
 
 float h16_idx(uint idx) {
     vec2 hp = unpackHalf2x16(p.params[idx >> 1u]);
     return ((idx & 1u) == 0u) ? hp.x : hp.y;
+}
+
+int dp4a_v4(ivec4 w, ivec4 a) {
+    return dotPacked4x8EXT(w.x, a.x)
+         + dotPacked4x8EXT(w.y, a.y)
+         + dotPacked4x8EXT(w.z, a.z)
+         + dotPacked4x8EXT(w.w, a.w);
 }
 
 float warp_sum(float v) {
@@ -53,35 +61,35 @@ void main() {
     uint row = (ONE_ROW != 0u) ? gl_WorkGroupID.x : (gl_WorkGroupID.x * 8u + warp);
     if (row >= pc.n_rows) { return; }
 
-    uint sub = tid & 3u;
-    uint blk0 = (ONE_ROW != 0u) ? (tid >> 2u) : (lane >> 2u);
-    uint blk_step = (ONE_ROW != 0u) ? 64u : 8u;
-    uint cbase = row * pc.n_blocks * 4u;
+    uint sub = tid & 1u;
+    uint blk0 = (ONE_ROW != 0u) ? (tid >> 1u) : (lane >> 1u);
+    uint blk_step = (ONE_ROW != 0u) ? 128u : 16u;
+    uint cbase = row * pc.n_blocks * 2u;
     uint pbase = row * pc.n_blocks;
 
     if (M <= 4u) {
         float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
         for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
-            ivec2 wv = c.codes[cbase + blk * 4u + sub];
+            ivec4 wv = c.codes[cbase + blk * 2u + sub];
             float d = h16_idx(pbase + blk);
             {
-                ivec2 av = act.a[blk * 4u + sub];
-                acc0 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[blk];
+                ivec4 av = act.a[blk * 2u + sub];
+                acc0 += float(dp4a_v4(wv, av)) * d * asc.s[blk];
             }
             if (M > 1u) {
                 uint mb = pc.n_blocks + blk;
-                ivec2 av = act.a[mb * 4u + sub];
-                acc1 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+                ivec4 av = act.a[mb * 2u + sub];
+                acc1 += float(dp4a_v4(wv, av)) * d * asc.s[mb];
             }
             if (M > 2u) {
                 uint mb = 2u * pc.n_blocks + blk;
-                ivec2 av = act.a[mb * 4u + sub];
-                acc2 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+                ivec4 av = act.a[mb * 2u + sub];
+                acc2 += float(dp4a_v4(wv, av)) * d * asc.s[mb];
             }
             if (M > 3u) {
                 uint mb = 3u * pc.n_blocks + blk;
-                ivec2 av = act.a[mb * 4u + sub];
-                acc3 += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[mb];
+                ivec4 av = act.a[mb * 2u + sub];
+                acc3 += float(dp4a_v4(wv, av)) * d * asc.s[mb];
             }
         }
         acc0 = warp_sum(acc0);
@@ -132,16 +140,28 @@ void main() {
     float acc[M];
     for (uint m = 0u; m < M; ++m) { acc[m] = 0.0; }
     for (uint blk = blk0; blk < pc.n_blocks; blk += blk_step) {
-        ivec2 wv = c.codes[cbase + blk * 4u + sub];
+        ivec4 wv = c.codes[cbase + blk * 2u + sub];
         float d = h16_idx(pbase + blk);
         for (uint m = 0u; m < M; ++m) {
             uint m_blk = m * pc.n_blocks + blk;
-            ivec2 av = act.a[m_blk * 4u + sub];
-            acc[m] += float(dotPacked4x8EXT(wv.x, av.x) + dotPacked4x8EXT(wv.y, av.y)) * d * asc.s[m_blk];
+            ivec4 av = act.a[m_blk * 2u + sub];
+            acc[m] += float(dp4a_v4(wv, av)) * d * asc.s[m_blk];
         }
     }
     for (uint m = 0u; m < M; ++m) { acc[m] = warp_sum(acc[m]); }
-    if (lane == 0u) {
+    if (ONE_ROW != 0u) {
+        if (lane == 0u) {
+            for (uint m = 0u; m < M; ++m) { sm_m[m][warp] = acc[m]; }
+        }
+        barrier();
+        if (tid < M) {
+            float s = sm_m[tid][0] + sm_m[tid][1] + sm_m[tid][2] + sm_m[tid][3]
+                    + sm_m[tid][4] + sm_m[tid][5] + sm_m[tid][6] + sm_m[tid][7];
+            uint oidx = tid * pc.n_rows + row;
+            if (pc.mode == 1u) { o.outv[oidx] *= 1.0 / (1.0 + exp(-s)); }
+            else { o.outv[oidx] = s; }
+        }
+    } else if (lane == 0u) {
         for (uint m = 0u; m < M; ++m) {
             uint oidx = m * pc.n_rows + row;
             if (pc.mode == 1u) { o.outv[oidx] *= 1.0 / (1.0 + exp(-acc[m])); }

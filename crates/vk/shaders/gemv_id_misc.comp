@@ -41,6 +41,8 @@ const int IQ4NL_C[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 );
 shared int iq4_pair[256];
+shared uint sh_grid[512];
+shared uint sh_ksigns[128];
 
 const uint ONES = 0x01010101u;
 
@@ -94,6 +96,16 @@ void main() {
     if (FMT == 1u || FMT == 2u) {
         uint ii = gl_LocalInvocationIndex;
         iq4_pair[ii] = int((uint(IQ4NL_C[ii & 15u]) & 0xFFu) | ((uint(IQ4NL_C[ii >> 4u]) & 0xFFu) << 8u));
+        barrier();
+    } else if (FMT == 8u) {
+        uint ii = gl_LocalInvocationIndex;
+        sh_grid[ii] = tab[3976u + ii];
+        sh_grid[ii + 256u] = tab[3976u + ii + 256u];
+        barrier();
+    } else if (FMT == 13u) {
+        uint ii = gl_LocalInvocationIndex;
+        sh_grid[ii] = tab[3720u + ii];
+        if (ii < 128u) { sh_ksigns[ii] = tab[8u + ii]; }
         barrier();
     }
 
@@ -557,12 +569,13 @@ void main() {
             }
         }
     } else if (FMT == 8u) {
-        // FMT == 8u: IQ3_S (64B codes + 46B params per 256-elem block; grid table in tab[3976..4488])
-        uint ib = lane & 7u;
-        uint lb = lane >> 3u;
+        // FMT == 8u: IQ3_S (64B codes + 46B params per 256-elem block; 16 lanes/blk + LDS grid!)
+        uint ib = (lane & 15u) >> 1u;
+        uint half_l = lane & 1u;
+        uint lb = lane >> 4u;
         uint cbase = total_row * pc.n_blocks * 64u;
         uint pbase = total_row * pc.n_blocks * 46u;
-        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+        for (uint base = 0u; base < pc.n_blocks; base += 2u) {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint cb = cbase + blk * 64u;
@@ -576,14 +589,16 @@ void main() {
                 uint sb_idx = blk * 8u + ib;
                 uint a_rel = sb_idx * 8u;
                 int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
-                for (uint l = 0u; l < 4u; ++l) {
-                    uint cw = c.codes[(cb + ib * 8u + l * 2u) >> 2u];
-                    uint b_pair = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+                uint l0 = half_l * 2u;
+                uint cw = c.codes[(cb + ib * 8u + l0 * 2u) >> 2u];
+                for (uint dl = 0u; dl < 2u; ++dl) {
+                    uint l = l0 + dl;
+                    uint b_pair = (dl == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
                     uint i1 = (b_pair & 0xFFu) | ((qhb << (8u - 2u * l)) & 0x100u);
                     uint i2 = (b_pair >> 8u)   | ((qhb << (7u - 2u * l)) & 0x100u);
                     uint signs = p8(pb + 10u + ib * 4u + l);
-                    uint g1 = tab[3976u + i1];
-                    uint g2 = tab[3976u + i2];
+                    uint g1 = sh_grid[i1];
+                    uint g2 = sh_grid[i2];
                     uint sm1 = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
                              | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
                     uint am1 = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)
@@ -719,9 +734,10 @@ void main() {
             #undef Q51_FIN
         }
     } else if (FMT == 13u) {
-        uint ib = lane & 7u, lb = lane >> 3u;
+        // FMT == 13u: IQ3_XXS (16 lanes/blk + LDS grid & ksigns!)
+        uint ib = (lane & 15u) >> 1u, half_l = lane & 1u, lb = lane >> 4u;
         uint cbase = total_row * pc.n_blocks * 96u, pbase = total_row * pc.n_blocks * 2u;
-        for (uint base = 0u; base < pc.n_blocks; base += 4u) {
+        for (uint base = 0u; base < pc.n_blocks; base += 2u) {
             uint blk = base + lb;
             if (blk < pc.n_blocks) {
                 uint cb = cbase + blk * 96u, pb = pbase + blk * 2u;
@@ -730,11 +746,13 @@ void main() {
                 float db = d * (0.5 + float(aux >> 28u)) * 0.5;
                 uint sb_idx = blk * 8u + ib, a_rel = sb_idx * 8u;
                 int d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, d6 = 0, d7 = 0;
-                for (uint l = 0u; l < 4u; ++l) {
-                    uint cw = c.codes[(cb + 8u * ib + 2u * l) >> 2u];
-                    uint bp = ((l & 1u) == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
-                    uint signs = tab[8u + ((aux >> (7u * l)) & 127u)];
-                    uint g1 = tab[3720u + (bp & 0xFFu)], g2 = tab[3720u + (bp >> 8u)];
+                uint l0 = half_l * 2u;
+                uint cw = c.codes[(cb + 8u * ib + 2u * l0) >> 2u];
+                for (uint dl = 0u; dl < 2u; ++dl) {
+                    uint l = l0 + dl;
+                    uint bp = (dl == 0u) ? (cw & 0xFFFFu) : (cw >> 16u);
+                    uint signs = sh_ksigns[(aux >> (7u * l)) & 127u];
+                    uint g1 = sh_grid[bp & 0xFFu], g2 = sh_grid[bp >> 8u];
                     uint sm1 = ((signs & 1u) != 0u ? 0x000000FFu : 0u) | ((signs & 2u) != 0u ? 0x0000FF00u : 0u)
                              | ((signs & 4u) != 0u ? 0x00FF0000u : 0u) | ((signs & 8u) != 0u ? 0xFF000000u : 0u);
                     uint am1 = ((signs & 1u) != 0u ? 0x00000001u : 0u) | ((signs & 2u) != 0u ? 0x00000100u : 0u)

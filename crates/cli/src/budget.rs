@@ -155,6 +155,11 @@ pub fn should_auto_vram_ple_tp2_gib(
 
 /// Accurate **per-card** GPU memory budget for any supported GGUF across `tp ∈ {1, 2}` cards (`limit_gib` = per-card VRAM, e.g. `24.0` GiB on RTX 3090).
 pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -> Result<Budget> {
+    report_gguf_tp_backend(g, ctx, slots, tp, limit_gib, !cfg!(target_os = "macos"))
+}
+
+/// Backend-aware per-card GPU memory budget (`is_cuda = false` on Metal & Vulkan where Qwen4 PLE is zero-copy `mmap`).
+pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64, is_cuda: bool) -> Result<Budget> {
     let tp_f = tp.max(1) as f64;
     const GIB: f64 = 1_073_741_824.0;
     let embed_in_vram = limit_gib >= 40.0 && std::env::var("INK_HOST_EMBED").ok().as_deref() != Some("1");
@@ -200,7 +205,7 @@ pub fn report_gguf_tp(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib: f64) -
         let ple_vram_bytes = if ple_mode == Some("cpu")
             || ple_mode == Some("pread")
             || ple_mode == Some("0")
-            || (cfg!(target_os = "macos") && !force_gpu_ple)
+            || (!is_cuda && !force_gpu_ple)
         {
             0
         } else {

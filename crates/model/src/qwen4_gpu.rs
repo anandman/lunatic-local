@@ -1067,7 +1067,7 @@ impl Qwen4Gpu {
         let w_out_hc_up = DenseW::upload(gpu, sc, &mut keep, i_dummy, "output_hc_up.weight")?;
         let (w_output, q6kp_lo2_u32) = {
             let ent = sc.tensor("output.weight").context("missing output.weight in sidecar")?;
-            let max_q6kp_m = if cfg!(target_os = "macos") { 8usize } else { 4usize };
+            let max_q6kp_m = 8usize;
             let fits_uma_ws = !cfg!(target_os = "macos")
                 || (sc.raw_bytes().len() as u64).saturating_add(ent.codes_len) <= gpu.device_local_heap_bytes()
                 || std::env::var("LUNATIC_Q6KP").ok().as_deref() == Some("1");
@@ -1102,7 +1102,7 @@ impl Qwen4Gpu {
         // Draft-only Q4_K LM head for MTP proposals (target w_output stays untouched Q6_K -> 100% lossless!).
         // On Apple Silicon UMA, 49,152 rows (matching DFlash2's 49K shortlist) halves draft LM-head traffic
         // (113 MB -> 56.6 MB, -0.60 ms/draft on M4) while covering >99.4% of token frequency mass.
-        let default_mtp_vocab = if cfg!(target_os = "macos") { 49_152u32 } else { 98_304u32 };
+        let default_mtp_vocab = 49_152u32;
         let mtp_vocab: u32 = std::env::var("QWEN4_MTP_VOCAB")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1152,15 +1152,13 @@ impl Qwen4Gpu {
         sc.advise_dontneed_all();
 
         // ---- Allocate activations, states, and KV/indexer caches ----
-        // On Apple Silicon Metal (`ReplaySSM` + FP16 GDN state w/ FP32 math):
+        // On Metal & Vulkan (`ReplaySSM` + FP16 GDN state w/ FP32 math):
         // - `gdn_f16` halves every GDN state matrix (60 MiB -> 30 MiB on 35B, saving 120 MiB across live + 3 prefix slots).
         // - `replay_ssm` keeps a SINGLE live state slot (`n_slots_state = 1` instead of `m_cap + 1 = 9`, saving another 262 MiB!),
         //   runs batched verify in zero-write read-only mode (`0x2000_0000`), and commits `1..=n_kept` accepted tokens in place
         //   via a <0.3 ms 30-layer state-only replay!
-        let gdn_f16 = cfg!(target_os = "macos")
-            && !matches!(std::env::var("QWEN4_GDN_F32").ok().as_deref(), Some("1" | "true"));
-        let replay_ssm = cfg!(target_os = "macos")
-            && m_cap > 1
+        let gdn_f16 = !matches!(std::env::var("QWEN4_GDN_F32").ok().as_deref(), Some("1" | "true"));
+        let replay_ssm = m_cap > 1
             && !matches!(std::env::var("QWEN4_NO_REPLAY_SSM").ok().as_deref(), Some("1" | "true"));
         let n_slots_state = if replay_ssm || m_cap <= 1 { 1 } else { m_cap + 1 };
         let gdn_state_elems = n_gdn * nv * d_state * d_state;
@@ -1735,7 +1733,7 @@ impl Qwen4Gpu {
                     &keep[w_output.ci], &keep[w_output.pi], &keep[i_cur_q8], &keep[i_cur_sa],
                     &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[dst_argmax],
                 );
-                if cfg!(target_os = "macos") && m >= 4 {
+                if m >= 4 {
                     let lg = &keep[i_logits];
                     let pxm = push_pipe(pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, m, c, p, q8, sa, xm, up, met, lg)?);
                     let pfl = push_pipe(pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, m, c, p, q8, sa, xm, up, met, lg)?);
@@ -1835,8 +1833,8 @@ impl Qwen4Gpu {
                 &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[i_logits],
             );
             for &fm in &[1usize, 2, 4, 8] {
-                if cfg!(target_os = "macos") && fm >= 4 {
-                    continue; // On macOS M>=4 trunk already ran Q6KP_OP_FULL_LOGITS into `i_logits`!
+                if fm >= 4 {
+                    continue; // M>=4 trunk already ran Q6KP_OP_FULL_LOGITS into `i_logits`!
                 }
                 if fm <= m_cap && (fm == 1 || fm == m_cap || fm == 2 || fm == 4) {
                     let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, fm as u32, c, p, q8, sa, xm, up, met, lg)?);

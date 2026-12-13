@@ -646,22 +646,12 @@ impl Engine {
                 }
                 (ModelGraph::Inkling(ig, dspark), stops)
             } else if arch == "qwen4exp" {
-                // On Apple Silicon Metal (`ReplaySSM`, single-slot FP16 GDN state), `batch_m = 8` costs ~0 extra state RAM
+                // On Metal & Vulkan (`ReplaySSM`, single-slot FP16 GDN state), `batch_m = 8` costs ~0 extra state RAM
                 // and powers both block-8 DFlash 2 (`dflash-Qwen4-35B-A3B-*.gguf`) and 8-token `ShadowBurstDrafter` / `prediction`!
-                let eff_nd = if n_draft == usize::MAX {
-                    if cfg!(target_os = "macos") || draft_path.is_some() { 7 } else { 1 }
-                } else {
-                    n_draft
-                };
+                let eff_nd = if n_draft == usize::MAX { 7 } else { n_draft };
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
-                let batch_m = if cfg!(target_os = "macos") && (load_mtp || eff_nd > 0) {
-                    (eff_nd + 1).max(8)
-                } else if load_mtp {
-                    eff_nd + 1
-                } else {
-                    1
-                };
+                let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
                 let q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
                     &g,
                     &cfg,

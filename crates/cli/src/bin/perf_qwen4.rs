@@ -379,13 +379,7 @@ fn main() -> Result<()> {
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
         let load_mtp = n_draft > 0 || draft_path.is_some();
-        let batch_m = if cfg!(target_os = "macos") && load_mtp {
-            (n_draft + 1).max(8)
-        } else if load_mtp {
-            n_draft + 1
-        } else {
-            1
-        };
+        let batch_m = if load_mtp { (n_draft + 1).max(8) } else { 1 };
         let t_load = Instant::now();
         let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
             &g,
