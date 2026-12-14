@@ -20,7 +20,7 @@
 use anyhow::Result;
 use cuda::params::{Q4MoeArgs, QscQuantXArgs};
 use cuda::qsc_cuda::{QscLinear, QscMoeExperts};
-use cuda::qwen4::{partition_layers, PleModePref};
+use cuda::qwen4::{partition_layers, partition_layers_weighted, PleModePref};
 use cuda::runner::CudaSampleCfg;
 use cuda::runtime::{init, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use cuda::tp::resolve_pp_tp_devices;
@@ -217,6 +217,11 @@ fn qwen4_pp_kernels_and_topology_unit() {
     assert_eq!(partition_layers(48, 4), vec![(0, 12), (12, 24), (24, 36), (36, 48)]);
     assert_eq!(partition_layers(48, 8), vec![(0, 6), (6, 12), (12, 18), (18, 24), (24, 30), (30, 36), (36, 42), (42, 48)]);
     assert_eq!(partition_layers(40, 3), vec![(0, 14), (14, 27), (27, 40)]);
+    assert_eq!(partition_layers_weighted(48, 3, true), vec![(0, 16), (16, 33), (33, 48)]);
+    assert_eq!(partition_layers_weighted(48, 4, true), vec![(0, 12), (12, 25), (25, 37), (37, 48)]);
+    assert_eq!(partition_layers_weighted(48, 7, true), vec![(0, 7), (7, 14), (14, 21), (21, 28), (28, 35), (35, 42), (42, 48)]);
+    // Small toy models (< 2 * pp_stages) keep uniform split so every stage gets >= 1 layer.
+    assert_eq!(partition_layers_weighted(4, 4, true), vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
 }
 
 fn upload_bytes(ctx: &Context, bytes: &[u8]) -> Result<DeviceBuffer> {
@@ -740,6 +745,16 @@ fn qwen38_flash_next_pp_tp_end_to_end_parity() -> Result<()> {
         eng.reset()?;
         let (s2, _) = eng.generate_stream(&prompt, 6, Some((&scfg, 12345)), &mut |_| true)?;
         assert_eq!(s1, s2, "{label}: stochastic GPU-sampled MTP not deterministic");
+
+        // 6. Repeated-pattern prompt forcing suffix-automaton match (`match_len >= 5 > k`)!
+        let rep_pat = [10u32, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+        let mut rep_prompt = Vec::new();
+        for _ in 0..8 {
+            rep_prompt.extend_from_slice(&rep_pat);
+        }
+        eng.reset()?;
+        let (rep_toks, _) = eng.generate_stream(&rep_prompt, 12, None, &mut |_| true)?;
+        assert_eq!(rep_toks.len(), 12, "{label}: suffix-match generation truncated");
     }
 
     Ok(())
