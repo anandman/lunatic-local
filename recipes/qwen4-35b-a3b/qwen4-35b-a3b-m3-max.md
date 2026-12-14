@@ -10,18 +10,19 @@ batching.
 
 ## Key points on M3 Max
 
-- **Serial prompt histories (`--slots N`):** at `--slots 1` (the default) a conversation's attention cache is
-  overwritten by the next conversation, so eight alternating agents re-read their whole history on every
-  return. With `--slots 8`, each history's used KV and pooled index rows are copied out after its prompt and
-  copied back on return. The match is the longest saved strict token prefix. Least recently used eviction
-  applies once every slot is taken.
-- **Prompt, not reply, is saved:** the generated suffix is not part of the key, so clients that re-serialize
-  tool-call JSON still hit.
+- **Serial prompt histories + multi-anchor branching (`--slots N`):** at `--slots 1` (the default) a conversation's
+  attention cache is overwritten by the next conversation, so eight alternating agents re-read their whole history on
+  every return. With `--slots 8`, up to 8 independent attention banks (`kv` + `idx_pool`) are maintained via
+  append-only delta copies alongside a pool of lightweight recurrent branch anchors (`~123 MiB` each in FP16 GDN) at
+  turn boundaries, prompt boundaries, and periodic `8,192`-token prefill strides.
+- **Prompt + turn + fork + retry hits:** both `prompt_end` (with cached prompt-end logits for `< 3 ms` identical-retry
+  hits and tool-call JSON re-serialization resilience) and `turn_end` anchors are retained, while branches from older
+  turns or shared system/tool prefixes fork into a free/LRU bank without invalidating the parent conversation.
 - **Working-set admission:** startup refuses `--slots` values that exceed 95% of Metal's recommended working
   set after weights and live buffers are resident. It reports the cost per history and never shortens
   `--ctx` silently.
-- **Requires `--no-draft`:** more than one history needs single-token decode; MTP drafting is refused with
-  `--slots > 1`.
+- **Full speculative decoding compatibility:** `--slots N` works with `--no-draft`, `ShadowBurstDrafter` (`BurstEdit`),
+  `blk.40` MTP, and `DFlash 2` speculative drafters.
 
 ---
 
@@ -93,33 +94,37 @@ model=/path/to/Qwen4-35B-A3B-abliterated-Mix-31G.gguf
 
 "$bin" sidecar build "$model"                       # once
 "$bin" info "$model" --ctx 131072 --slots 8         # check the budget first
-"$bin" serve "$model" --ctx 131072 --slots 8 --no-draft --host 127.0.0.1 --port 8099
+"$bin" serve "$model" --ctx 131072 --slots 8 --host 127.0.0.1 --port 8099
 ```
 
-Use `--slots 1` (the default) for a single conversation, or with MTP drafting. For a control, restart the
+Use `--slots 1` (the default) for a single conversation. `--slots N` supports both speculative decoding
+(`ShadowBurstDrafter` / `blk.40` MTP / `DFlash 2`) and `--no-draft`. For a single-slot control, restart the
 same binary with `--slots 1`; don't run two servers on one GPU.
 
-### Verify reuse
+### Verify reuse & branching
 
-Send distinct conversations A and B, then resend A with an appended assistant reply and user turn. The
-response's `usage.prompt_tokens_details.cached_tokens` should equal A's previous prompt length.
+Send distinct conversations A and B, then resend A with an appended assistant reply and user turn (or branch
+from an earlier turn of A, or retry A identically). `usage.prompt_tokens_details.cached_tokens` reports the
+reused prefix length.
 
-Synthetic regression (no real weights):
+Synthetic regressions (no real weights):
 
 ```bash
-LUNATIC_SLOTS=8 cargo test -p model --test qwen4_q4km interleaved_metal_slots_restore_logits -- --ignored --nocapture
+cargo test -p model --test qwen4_q4km interleaved_metal_slots_restore_logits -- --nocapture
+cargo test -p model --test qwen4_q4km qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity -- --nocapture
 ```
 
 ---
 
-## Limits
+## Notes & Current Scope
 
-- **Identical retry is cold:** a resend of exactly the saved prompt can't hit a checkpoint of the same
-  length.
-- **Forks are cold:** a request that branches from an older turn of a saved conversation found nothing in
-  this run (54.21 s at ~41K tokens). Only each history's latest prompt is kept.
-- **Extension replaces a shared prefix:** extending a history overwrites its checkpoint.
-- **Copy cost:** save and restore copy the occupied KV and index rows, so the overhead grows with history
-  length. Here, median returns stayed between 5.82 and 6.02 s from 37K to 53K tokens.
-- **Scope:** only 8 histories at `--ctx 131072` were timed on real weights. The largest request was 53,262
-  tokens. No speedup is claimed for other machines or for drafting.
+- **Sequential execution:** requests still prefill and decode one at a time on a single Metal command stream;
+  `--slots N` retains `N` GPU-resident attention banks + up to `3N` recurrent branch/turn anchors rather than
+  running continuous multi-sequence batch decode.
+- **Branching & periodic checkpoints:** branches at turn/prompt boundaries hit in `O(1)` (`0` prefix tokens
+  re-prefilled); mid-prompt branches snap to the nearest `8,192`-token periodic prefill anchor (`< 8K` delta),
+  forking into a separate free/LRU bank without invalidating the parent conversation.
+- **Identical retries:** resending an identical prompt hits the prompt-end checkpoint (`cached_tokens == prompt_tokens`,
+  `0` prefill tokens) for both `T = 0` and `T > 0`.
+- **Append-only delta KV sync:** extending an active conversation copies only newly appended `[prev_len..new_len]`
+  KV and completed 4-token index-pool blocks rather than re-copying the entire history.

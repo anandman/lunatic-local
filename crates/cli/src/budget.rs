@@ -278,7 +278,10 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
                 _ => ctx > 8192,
             };
             let head_bytes = if q8 { 68 * 4 } else { u64::from(cfg.head_dim) * 2 };
-            metal_history_bytes(ctx, slots, cfg.n_qsa_layers(), cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
+            let mtp_eh = format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer());
+            let has_inline_mtp = cfg.nextn_layers > 0 && g.tensors.iter().any(|t| t.name == mtp_eh);
+            let n_qsa_budget = cfg.n_qsa_layers() + u32::from(has_inline_mtp);
+            metal_history_bytes(ctx, slots, n_qsa_budget, cfg.head_count_kv, head_bytes, cfg.idx_head_dim) as f64 / GIB
         } else {
             kv_gib
         };

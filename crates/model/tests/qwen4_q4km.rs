@@ -417,21 +417,22 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(target_os = "macos")]
 #[test]
-#[ignore = "run separately with LUNATIC_SLOTS=8"]
 fn interleaved_metal_slots_restore_logits() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(std::env::var("LUNATIC_SLOTS")?, "8");
-    let gpu = Gpu::new()?;
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
     let tmp = std::env::temp_dir().join(format!("lunatic_q4_banks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir(&tmp)?;
     let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
     let path = tmp.join("toy.qsc");
     sidecar::build(&g, &path, 16384)?;
     let sc = Sidecar::open(&path)?;
     let cfg = Qwen4Config::from_gguf(&g)?;
-    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 1, None, false)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 256, 1, None, false, None, 8)?;
     let prefixes: Vec<Vec<u32>> = (0..8)
         .map(|a| (0..65 + a).map(|i| (i * 7 + a * 13) % 120).collect())
         .collect();
@@ -470,6 +471,160 @@ fn interleaved_metal_slots_restore_logits() -> Result<()> {
     })?;
     replay[prefixes[0].len()] = (generated[0] + 1) % 120;
     assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay, false)?, prefixes[0].len());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Result<()> {
+    use model::sample::SampleCfg;
+
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_branch_mtp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    // Cold oracle engine (`slots = 1`, `--no-draft`)
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut run_cold = |prompt: &[u32], max_new: usize| -> Result<Vec<u32>> {
+        oracle.reset_state(&gpu)?;
+        let mut out = Vec::new();
+        oracle.generate_stream(&gpu, prompt, max_new, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok(out)
+    };
+
+    // Multi-slot speculative engine (`slots = 4`, `batch_m = 8`, `load_mtp = true`, `--chunk 16` -> periodic anchors every 64 tokens!)
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 4)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    assert!(eng.has_mtp, "expected inline MTP block active with --slots 4");
+
+    // 1. Agent 0 prefills a 140-token prompt (emits periodic anchors at 64 & 128 + prompt_end at 140 + turn_end at 148)
+    let agent0_t1: Vec<u32> = (0..140).map(|i| ((i * 17 + 5) % 120) as u32).collect();
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?, 0);
+    let mut a0_out1 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t1, 8, 1, None, None, &[], &mut |t| {
+        a0_out1.push(t);
+        true
+    })?;
+    assert_eq!(a0_out1, run_cold(&agent0_t1, 8)?, "Agent 0 Turn 1 MTP diverged from cold oracle");
+
+    // 2. Identical prompt retry (`l == prompt.len()`): 100% cache hit (`hit == 140`, 0 prefill tokens) for BOTH T > 0 & greedy!
+    let scfg = SampleCfg { temp: 0.85, top_k: 40, top_p: 0.95, min_p: 0.0 };
+    let retry_hit_t = eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?;
+    assert_eq!(retry_hit_t, agent0_t1.len());
+    let mut retry_sampled = Vec::new();
+    eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &agent0_t1[retry_hit_t..],
+        6,
+        1,
+        Some((&scfg, 4242)),
+        None,
+        &[],
+        &mut |t| {
+            retry_sampled.push(t);
+            true
+        },
+    )?;
+    assert_eq!(retry_sampled.len(), 6);
+
+    let retry_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t1, true)?;
+    assert_eq!(retry_hit, agent0_t1.len(), "expected 100% identical-retry cache hit");
+    let mut retry_out = Vec::new();
+    let retry_stats = eng.generate_stream_spec(
+        &gpu,
+        Some(&sc),
+        &agent0_t1[retry_hit..],
+        8,
+        1,
+        None,
+        None,
+        &[],
+        &mut |t| {
+            retry_out.push(t);
+            true
+        },
+    )?;
+    assert_eq!(retry_out, a0_out1, "identical-retry MTP output diverged from cold Turn 1");
+    assert!(retry_stats.prefill_secs < 0.005, "identical retry should do 0 GPU prefill");
+
+    // 3. Interleave Agent 1 (sharing the first 75 tokens of Agent 0's system/tools prefix!) -> hits periodic anchor at 64!
+    let mut agent1_t1 = agent0_t1[..75].to_vec();
+    agent1_t1.extend((0..35).map(|i| ((i * 23 + 31) % 120) as u32));
+    let a1_hit = eng.restore_prefix_or_reset(&gpu, &agent1_t1, true)?;
+    assert_eq!(a1_hit, 64, "Agent 1 sharing 75-tok system prefix should hit 64-tok periodic anchor");
+    let mut a1_out1 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent1_t1[a1_hit..], 8, 1, None, None, &[], &mut |t| {
+        a1_out1.push(t);
+        true
+    })?;
+    assert_eq!(a1_out1, run_cold(&agent1_t1, 8)?, "Agent 1 forked from periodic anchor diverged from cold oracle");
+
+    // 4. Advance Agent 0 through Turn 2 (`140 + 8 + 30 = 178` -> hits `turn_end` = `147` or `148`!),
+    //    then test a BRANCH from Agent 0's Turn 1 (`140` tokens + different continuation)!
+    let mut agent0_t2 = agent0_t1.clone();
+    agent0_t2.extend_from_slice(&a0_out1);
+    agent0_t2.extend((0..30).map(|i| ((i * 19 + 3) % 120) as u32));
+    let a0_t2_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t2, true)?;
+    assert!(
+        a0_t2_hit >= agent0_t1.len() + a0_out1.len() - 1,
+        "Agent 0 Turn 2 should hit Turn-1 end anchor (>= {}), got {a0_t2_hit}",
+        agent0_t1.len() + a0_out1.len() - 1
+    );
+    let mut a0_out2 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t2[a0_t2_hit..], 8, 1, None, None, &[], &mut |t| {
+        a0_out2.push(t);
+        true
+    })?;
+    assert_eq!(a0_out2, run_cold(&agent0_t2, 8)?, "Agent 0 Turn 2 MTP diverged from cold oracle");
+
+    // 5. Branch conversation from Agent 0's older Turn 1 (`140` tokens) AFTER Agent 0 already moved to `186` tokens!
+    let mut branch_from_t1 = agent0_t1.clone();
+    branch_from_t1.extend((0..28).map(|i| ((i * 41 + 9) % 120) as u32));
+    let branch_hit = eng.restore_prefix_or_reset(&gpu, &branch_from_t1, true)?;
+    assert_eq!(
+        branch_hit,
+        agent0_t1.len(),
+        "branch from older Turn 1 should hit preserved 140-token Turn-1 anchor (NOT 0!)"
+    );
+    let mut branch_out = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &branch_from_t1[branch_hit..], 8, 1, None, None, &[], &mut |t| {
+        branch_out.push(t);
+        true
+    })?;
+    assert_eq!(branch_out, run_cold(&branch_from_t1, 8)?, "branched conversation MTP diverged from cold oracle");
+
+    // 6. Verify Agent 0's Turn 2 state (`178+` tokens) was NOT overwritten by the branch (Agent 0 Turn 3 still hits >= 178)!
+    let mut agent0_t3 = agent0_t2.clone();
+    agent0_t3.extend_from_slice(&a0_out2);
+    agent0_t3.extend((0..20).map(|i| ((i * 13 + 7) % 120) as u32));
+    let a0_t3_hit = eng.restore_prefix_or_reset(&gpu, &agent0_t3, true)?;
+    assert!(
+        a0_t3_hit >= agent0_t2.len(),
+        "Agent 0 Turn 3 should still hit >= {} after sibling branch forked into separate bank, got {a0_t3_hit}",
+        agent0_t2.len()
+    );
+    let mut a0_out3 = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &agent0_t3[a0_t3_hit..], 8, 1, None, None, &[], &mut |t| {
+        a0_out3.push(t);
+        true
+    })?;
+    assert_eq!(a0_out3, run_cold(&agent0_t3, 8)?, "Agent 0 Turn 3 MTP diverged from cold oracle");
+
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 

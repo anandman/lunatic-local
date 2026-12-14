@@ -745,7 +745,11 @@ impl Engine {
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
                 let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
-                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_draft(
+                let slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_slots(
                     &g,
                     &cfg,
                     &sc,
@@ -755,6 +759,7 @@ impl Engine {
                     None,
                     load_mtp,
                     draft_path,
+                    slots,
                 )?;
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
