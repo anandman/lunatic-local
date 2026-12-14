@@ -611,18 +611,24 @@ impl Engine {
                     let is_qwen35 = arch == "qwen35";
                     drop(g);
                     let ctx_usize = ctx as usize;
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
+                    let pp_size = std::env::var("LUNATIC_PP")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&p| (1..=8).contains(&p))
+                        .unwrap_or(1);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
                         let eff_nd = if n_draft == usize::MAX { 1 } else { n_draft };
-                        let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(tp_size, vram0, ctx_usize));
-                        cuda::CudaEngine::open_qwen4(
+                        let eff_chunk = chunk.unwrap_or_else(|| cuda::qwen4::default_qwen4_prefill_chunk(pp_size * tp_size, vram0, ctx_usize));
+                        cuda::CudaEngine::open_qwen4_pp_tp(
                             model,
                             ctx_usize,
                             eff_chunk,
                             eff_nd,
                             None,
                             cuda::PleModePref::from_env(),
+                            pp_size,
                             tp_size,
                             devices_spec,
                         )?

@@ -3001,6 +3001,15 @@ LF_DEV void qsc_unpack_b32_dp4a(
         dl1 = dl0;
     } else if constexpr (FMT == QSC_FMT_IQ1M) {
         qsc_iq1m_sub32(rc, rp, b32, tsc, w8, dl0, dl1);
+    } else if constexpr (FMT == QSC_FMT_Q8) {
+        const uint16_t* rp16 = (const uint16_t*)rp;
+        dl0 = __half2float(__ushort_as_half(L2_PF ? __ldcs(rp16 + b32) : __ldg(rp16 + b32))) * tsc;
+        dl1 = dl0;
+        const uint8_t* cp = rc + (int64_t)b32 * 32;
+        uint4 v0 = L2_PF ? qsc_ldcs_l2_256_u4((const uint4*)(cp + 0))  : __ldg((const uint4*)(cp + 0));
+        uint4 v1 = L2_PF ? qsc_ldcs_l2_256_u4((const uint4*)(cp + 16)) : __ldg((const uint4*)(cp + 16));
+        w8[0] = v0.x; w8[1] = v0.y; w8[2] = v0.z; w8[3] = v0.w;
+        w8[4] = v1.x; w8[5] = v1.y; w8[6] = v1.z; w8[7] = v1.w;
     } else if constexpr (FMT == QSC_FMT_IQ4XS) {
         int blk = b32 >> 3;
         int ib = b32 & 7;
@@ -3277,6 +3286,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_q4k_o1_16_lpt(c
 extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w13_q5k_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q5K, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq4nl_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ4NL, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq1s_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ1S, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w13_q8_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_Q8, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w13_iq1m_o1_16_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w13_o1_16_spec_impl<QSC_FMT_IQ1M, true>(a); }
 
 // Fast 8-lane/row (`32` rows/CTA, `STACK:0 LOCAL:0`) O(1) LPT MoE `w2` for `IQ3_S`, `IQ3_XXS`, `IQ2_XXS`,
@@ -3413,6 +3423,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq2s_m1_8l(const
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq2xs_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ2XS, true, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq4nl_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ4NL, true, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1s_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1S, true, false>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w2_q8_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, true, false>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1m_m1_8l(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1M, true, false>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq3s_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ3S, false, true>(a); }
@@ -3424,6 +3435,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq4nl_o1_8l_lpt(
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq4xs_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ4XS, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q5k_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q5K, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1s_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1S, false, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q8_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1m_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1M, false, true>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q4k_o1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_o1_impl<QSC_FMT_Q4K, 4>(a); }

@@ -90,6 +90,7 @@ KEY `serve` OPTIONS:
   --bf16                          Force BF16 compute path where supported
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
+  --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
   --devices <d0[,d1]>             CUDA device ordinals (e.g. `0,1` for TP=2)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
@@ -145,6 +146,7 @@ OPTIONS:
   --bf16                          Prefer BF16 execution path
   --kv-bf16 | --kv-fp8            KV cache precision override
   --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
+  --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
   --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
@@ -283,6 +285,8 @@ mod tests {
             "xhigh",
             "--tp",
             "2",
+            "--pp",
+            "4",
         ]
         .into_iter()
         .map(String::from)
