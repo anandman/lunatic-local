@@ -417,6 +417,62 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run separately with LUNATIC_SLOTS=8"]
+fn interleaved_metal_slots_restore_logits() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(std::env::var("LUNATIC_SLOTS")?, "8");
+    let gpu = Gpu::new()?;
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_banks_{}", std::process::id()));
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 1, None, false)?;
+    let prefixes: Vec<Vec<u32>> = (0..8)
+        .map(|a| (0..65 + a).map(|i| (i * 7 + a * 13) % 120).collect())
+        .collect();
+    // Compare identical prefill/decode splits with and without intervening agents.
+    let mut expected = Vec::new();
+    for prefix in &prefixes {
+        assert_eq!(eng.prime_prefix(&gpu, prefix)?, 0);
+        let (_, logits, _) = eng.step_logits(&gpu, 11, prefix.len() as u32)?;
+        expected.push(logits);
+    }
+    for (prefix, reference) in prefixes.iter().zip(&expected) {
+        let mut turn = prefix.clone();
+        turn.push(11);
+        let (actual, hit) = eng.eval_logits(&gpu, &turn)?;
+        assert_eq!(hit, prefix.len());
+        assert!(cosine(reference, &actual) > 0.99999);
+        eng.save_prefix_ckpt(&gpu, false)?;
+    }
+    // A read, even without a save, protects the first history from eviction.
+    let replay_of = |i: usize| [prefixes[i].as_slice(), &[11, 2]].concat();
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(0), false)?, prefixes[0].len() + 1);
+    assert_eq!(eng.prime_prefix(&gpu, &[119; 70])?, 0);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(1), false)?, 0);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay_of(0), false)?, prefixes[0].len() + 1);
+    eng.reset_state(&gpu)?;
+    let mut replay = prefixes[0].clone();
+    replay.extend_from_slice(&[11, 2]);
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay, false)?, 0);
+
+    // The server enters the speculative dispatcher even with --no-draft.
+    // A reserialized assistant message need not match the generated suffix.
+    let mut generated = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &prefixes[0], 3, 0, None, None, &[], &mut |t| {
+        generated.push(t);
+        true
+    })?;
+    replay[prefixes[0].len()] = (generated[0] + 1) % 120;
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &replay, false)?, prefixes[0].len());
+    Ok(())
+}
+
 #[test]
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

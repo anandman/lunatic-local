@@ -78,7 +78,8 @@ KEY `serve` OPTIONS:
   --host <IP>                     Bind IP address [default: 127.0.0.1]
   --port <PORT>                   Listen TCP port [default: 8080]
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     Concurrent continuous-batching KV slots [default: 1]
+  --slots <N>                     KV slots [default: 1]; on Metal Qwen4, serial prompt histories
+                                  (--slots > 1 requires --no-draft), not concurrent decode
   --draft <DRAFT.gguf>            Speculative draft GGUF (DSpark / MTP drafter)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
@@ -133,7 +134,8 @@ OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
   --port <PORT>                   TCP port [default: 8080]
   --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     Concurrent KV slots for continuous batching [default: 1]
+  --slots <N>                     KV slots [default: 1]; on Metal Qwen4, serial prompt histories
+                                  (--slots > 1 requires --no-draft), not concurrent decode
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
@@ -171,7 +173,8 @@ DESCRIPTION:
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
-  --slots <N>                     Number of concurrent KV slots [default: 1]
+  --slots <N>                     KV slots [default: 1]; on Metal Qwen4, serial prompt histories
+                                  (--slots > 1 requires --no-draft), not concurrent decode
   --tp <1|2>                      Tensor-parallel shard count [default: 1]
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
 "
