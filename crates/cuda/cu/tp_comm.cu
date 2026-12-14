@@ -177,11 +177,12 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         && (a.norm_w == nullptr)
         && (a.residual_in == nullptr)
         && ((total & 7) == 0)
-        && (n_u4 <= 1024);
+        && (n_u4 <= 1280);
     uint4 lv0 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv1 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv2 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv3 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 lv4 = make_uint4(0u, 0u, 0u, 0u);
     if (use_reg_cache) {
         if (tid < n_u4) {
             lv0 = src_u4[tid];
@@ -198,6 +199,10 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         if (tid + 768 < n_u4) {
             lv3 = src_u4[tid + 768];
             tp2_st_wt_u4(rem_u4 + tid + 768, lv3);
+        }
+        if (tid + 1024 < n_u4) {
+            lv4 = src_u4[tid + 1024];
+            tp2_st_wt_u4(rem_u4 + tid + 1024, lv4);
         }
     } else {
         for (int i = gtid; i < n_u4; i += gstride) {
@@ -417,6 +422,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
         if (tid + 256 < n_u4) out_u4[tid + 256] = add_bf16_u4(lv1, tp2_ld_cv_u4(peer_u4 + tid + 256));
         if (tid + 512 < n_u4) out_u4[tid + 512] = add_bf16_u4(lv2, tp2_ld_cv_u4(peer_u4 + tid + 512));
         if (tid + 768 < n_u4) out_u4[tid + 768] = add_bf16_u4(lv3, tp2_ld_cv_u4(peer_u4 + tid + 768));
+        if (tid + 1024 < n_u4) out_u4[tid + 1024] = add_bf16_u4(lv4, tp2_ld_cv_u4(peer_u4 + tid + 1024));
         return;
     }
     for (int i = gtid; i < n_u4; i += gstride) {

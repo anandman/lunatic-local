@@ -39,15 +39,26 @@ hf download unsloth/Qwen3.8-Flash-Next-GGUF \
 
 Place `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` in the same directory (or parent directory) as `Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf` — `lunatic-local` auto-discovers it (or pass `LUNATIC_MTP_PATH=/path/to/mtp-Qwen3.8-Flash-Next-Q8_0.gguf`).
 
-### Serve on `8×` RTX 3090 (`256K` Context, OpenAI / Anthropic / Responses APIs)
+### Serve on `6×`–`8×` RTX 3090 (`256K` Context, OpenAI / Anthropic / Responses APIs)
 
 ```bash
-# Mode A (Recommended): Full Q8_0 trunk + external Q8_0 MTP + 256K context + RAM-cached HostPread PLE
+# Mode A (8x RTX 3090, PP=4 x TP=2): Full Q8_0 trunk + external Q8_0 MTP + 256K ctx + RAM-cached HostPread PLE
 ./target/release/lunatic-local serve \
   ./models/Qwen3.8-Flash-Next-Q8_0/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf \
-  --pp 4 --tp 2 --ctx 262144 --chunk 1024 --ple-cpu --port 8080
+  --pp 4 --tp 2 --ctx 262144 --chunk 1024 --ple-cpu --n-draft 3 --port 8080
 
-# Mode B: 100% All-VRAM Distributed PLE (PpPleComm across all 8 GPUs, zero host PLE I/O)
+# Mode A-6GPU (6x RTX 3090, PP=3 x TP=2 — MAX DECODE SPEED: 165–190 tok/s on 6 cards!):
+# Weighted partition [16, 17, 15+MTP] fits 180B Q8_0 + external Q8_0 MTP + full 256K ctx in 23.3 GiB/card!
+./target/release/lunatic-local serve \
+  ./models/Qwen3.8-Flash-Next-Q8_0/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf \
+  --pp 3 --tp 2 --ctx 262144 --ple-cpu --n-draft 3 --port 8080
+
+# Mode A-7GPU (7x RTX 3090, PP=7 x TP=1 — MAX 250K PREFILL: 12,325 tok/s, 20.8 GiB/card):
+./target/release/lunatic-local serve \
+  ./models/Qwen3.8-Flash-Next-Q8_0/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf \
+  --pp 7 --tp 1 --ctx 262144 --chunk 1024 --ple-cpu --n-draft 3 --port 8080
+
+# Mode B (8x RTX 3090, 100% All-VRAM Distributed PLE via PpPleComm, zero host PLE I/O):
 ./target/release/lunatic-local serve \
   ./models/Qwen3.8-Flash-Next-Q8_0/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf \
   --pp 4 --tp 2 --ctx 262144 --chunk 1024 --no-draft --ple-gpu --port 8080
@@ -72,9 +83,27 @@ Place `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` in the same directory (or parent direct
 
 ---
 
-## 4. Verified RTX 3090 (`sm_86`) Benchmarks & Silicon Profiles
+## 4. Verified Real-Model RTX 3090 (`sm_86`) Benchmarks (`unsloth/Qwen3.8-Flash-Next-GGUF Q8_0`)
 
-### A. Live Multi-GPU `PP × TP` Scaling on Real `Qwen4-35B-A3B-UD-IQ4_XS` (`125K` NIAH, `infer1` EPYC 7262 PCIe Gen4)
+### A. Live `unsloth/Qwen3.8-Flash-Next-Q8_0` (`180B / 6B`, `256K` Context, External `Q8_0` MTP) on `infer1`
+
+Measured live on AMD EPYC 7262 PCIe Gen4 + NVIDIA RTX 3090 (`sm_86`, 24 GB) with `unsloth/Qwen3.8-Flash-Next-Q8_0` (`176 GiB` 6-shard GGUF + `3.9 GiB` `mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, `125 GiB` `.qsc` sidecar skipping PLE):
+
+| Workload (`ctx = 262,144`, `kv = q8_0`, `HostPread` PLE) | **`6×` RTX 3090 (`PP=3 × TP=2`, `16/17/15+MTP`, `n_draft=3`)** | **`7×` RTX 3090 (`PP=7 × TP=1`, `7×6+6+MTP`, `n_draft=2`)** |
+|---|---:|---:|
+| **Cold Startup Load Time** *(6/7-thread parallel loader)* | **`64–72 s`** | **`64.7 s`** *(down from `219–370 s`!)* |
+| **Peak VRAM / Card (`256K` ctx + MTP)** | **`23.29 GiB`** (`chunk=512`) | **`20.76 GiB`** (`chunk=1024`) |
+| **Plain `M=1` Decode** (`perf_qwen4`, `24/24` parity) | **`118.51 tok/s`** *(8.44 ms/tok, **+46.2%**!)* | `81.05–85.56 tok/s` |
+| **Short MTP Decode** (`perf_qwen4`, `128/128` exact parity) | **`184.85 tok/s`** *(5.41 ms/tok, 2.70 tok/rnd!)* | `127.80 tok/s` |
+| **HTTP SSE `code-1024-greedy`** (`1024` gen tok) | **`190.33 tok/s`** *(5.37 s, 97.9 ms TTFT!)* | `127.67 tok/s` *(8.01 s)* |
+| **HTTP SSE `prose-1024-greedy`** (`1024` gen tok) | **`165.05 tok/s`** *(6.20 s, 83.2 ms TTFT!)* | `116.59 tok/s` *(8.77 s)* |
+| **HTTP SSE `prose-1024-sampled` (`temp=0.7`)** (`1024` gen tok) | **`153.44 tok/s`** *(6.67 s, 75.8 ms TTFT!)* | `104.36 tok/s` *(9.80 s)* |
+| **HTTP SSE `88K` Prompt -> `512` Gen** (`87,632` prompt) | **`177.95 tok/s`** *(6,457 t/s pf)* | `128.92 tok/s` *(**11,924 t/s** pf, 7.35 s TTFT)* |
+| **HTTP SSE `220K` Prompt -> `512` Gen** (`219,014` prompt) | **`187.02 tok/s`** *(6,242 t/s pf)* | `130.40 tok/s` *(**12,415 t/s** pf, 17.64 s TTFT)* |
+| **`250K` NIAH (`250,000` tok) Prefill & Recall** | **`6,284.2 t/s`** (`39.78 s`, **`582139` PASS**) | **`12,325.0 t/s`** (**`20.28 s`**, **`582139` PASS**) |
+| **`250K` NIAH Turn-2 Cached TTFT & Depth Decode** | **`78.3 ms` TTFT · `175.41 tok/s`** (`931285` PASS!) | **`96.0 ms` TTFT · `120.11 tok/s`** (`931285` PASS!) |
+
+### B. Live Multi-GPU `PP × TP` Scaling on Real `Qwen4-35B-A3B-UD-IQ4_XS` (`125K` NIAH)
 
 | Topology | GPUs | PLE Mode | `125K` Prefill | `125K` Wall | `125K` Depth MTP Decode | Peak VRAM / Card |
 |---|---:|---|---:|---:|---:|---:|
@@ -86,7 +115,7 @@ Place `mtp-Qwen3.8-Flash-Next-Q8_0.gguf` in the same directory (or parent direct
 | `PP=4 × TP=1` (`chunk=1024`) | 4× 3090 | **`VramSharded` (`ple_stream`)** | **`17,292.3 t/s`** *(**3.61×** / `90.2%` linear!)* | **`7.23 s`** | `243.8 t/s` | `9.58 GiB` |
 | `PP=4 × TP=1` (`chunk=1024`) | 4× 3090 | `HostPread` | **`17,456.7 t/s`** *(**3.64×** / `91.1%` linear!)* | **`7.16 s`** | `236.3 t/s` | `6.89 GiB` |
 
-### B. Exact-Geometry `Qwen3.8-Flash-Next Q8_0` (`512` Experts, `top-10`, `inter=640`, `248K` Vocab, `ctx=262,144`) RTX 3090 Silicon Profile
+### C. Exact-Geometry `Qwen3.8-Flash-Next Q8_0` (`512` Experts, `top-10`, `inter=640`, `248K` Vocab, `ctx=262,144`) RTX 3090 Silicon Profile
 
 Measured on a real `2× RTX 3090 (TP=2)` PHB pair running 4 exact-dimension layers (`3` GDN + `1` QSA = `1/12` of the 48-layer trunk, `1/3` of one `PP=4 × TP=2` stage) all the way through **`258K` (`262,144`) context** (`bench_qwen38_exact_stage_256k_profile`, `Q8_0` KV):
 

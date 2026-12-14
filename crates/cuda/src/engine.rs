@@ -903,8 +903,14 @@ impl PpTpQwen4 {
         let tp_size = bundle.tp_size;
         let mut dev_names = Vec::with_capacity(pp_stages * tp_size);
         let mut ple_label = "None";
+        let expected_chunk = bundle.stages[0][0].chunk;
         for s in 0..pp_stages {
             for r in 0..tp_size {
+                assert_eq!(
+                    bundle.stages[s][r].chunk, expected_chunk,
+                    "PP stage {s} tp {r} chunk {} != stage 0 chunk {expected_chunk}",
+                    bundle.stages[s][r].chunk
+                );
                 dev_names.push(bundle.stages[s][r].device_name());
                 let lbl = bundle.stages[s][r].ple_mode_label();
                 if ple_label == "None" && lbl != "None" {
@@ -1173,7 +1179,15 @@ impl PpTpQwen4 {
         };
         let tp_mtp = self.lead.mtp_is_tp_sharded();
         let k_base = self.n_draft.clamp(1, 3);
-        let m_max = (k_base + 1).min(4);
+        let allow_k3 = self.lead.can_m4()
+            && std::env::var("LUNATIC_ADAPTIVE_K3").ok().as_deref() != Some("0");
+        let adaptive_k = k_base >= 2
+            && std::env::var("LUNATIC_ADAPTIVE_K").ok().as_deref() != Some("0");
+        let m_max = if allow_k3 { 4 } else { (k_base + 1).min(4) };
+        let mut cur_k = k_base;
+        let mut ema_acc: f32 = 0.78;
+        let mut last_was_suffix = false;
+        let mut suffix_cooldown: usize = 0;
 
         let t0 = std::time::Instant::now();
         let mut next_tok = if greedy {
@@ -1292,14 +1306,49 @@ impl PpTpQwen4 {
                 }
             }
 
+            if last_was_suffix && n_acc == 0 {
+                suffix_cooldown = 2;
+            } else {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            }
+            if adaptive_k && !(last_was_suffix && n_acc == 0) {
+                let d0 = if n_acc >= 1 { 1.0f32 } else { 0.0f32 };
+                ema_acc = 0.875 * ema_acc + 0.125 * d0;
+                if n_drafted >= 2 && n_acc >= 1 {
+                    let d1 = if n_acc >= 2 { 1.0f32 } else { 0.0f32 };
+                    ema_acc = 0.875 * ema_acc + 0.125 * d1;
+                }
+                if n_drafted >= 3 && n_acc >= 2 {
+                    let d2 = if n_acc >= 3 { 1.0f32 } else { 0.0f32 };
+                    ema_acc = 0.875 * ema_acc + 0.125 * d2;
+                }
+                // On 48-layer multi-stage PP models, 1 extra MTP draft costs ~0.4 ms (~2-3% of verify),
+                // so upgrading to k=3 (M=4) wins whenever per-token acceptance >= 0.70!
+                cur_k = if allow_k3 {
+                    match cur_k {
+                        1 => if ema_acc >= 0.62 { 2 } else { 1 },
+                        2 => if ema_acc >= 0.70 { 3 } else if ema_acc <= 0.48 { 1 } else { 2 },
+                        _ => if ema_acc <= 0.60 { 2 } else { 3 },
+                    }
+                } else if cur_k <= 1 {
+                    if ema_acc >= 0.62 { 2 } else { 1 }
+                } else if ema_acc <= 0.48 {
+                    1
+                } else {
+                    2
+                };
+            }
+
             let will_continue = !stopped && emitted < max_new && pos + m_max <= self.lead.ctx_cap;
-            let suffix_cont = if will_continue && greedy {
-                self.lead.pp_suffix_match(bonus, k_base)
+            let suffix_max_k = if allow_k3 { 3 } else { k_base };
+            let suffix_cont = if will_continue && greedy && suffix_cooldown == 0 {
+                self.lead.pp_suffix_match(bonus, suffix_max_k)
             } else {
                 Vec::new()
             };
-            let suffix_hit = !suffix_cont.is_empty();
-            let k_run = if !will_continue || suffix_hit { 0 } else { k_base };
+            let suffix_hit = suffix_cont.len() >= 2;
+            let next_k = cur_k.min(max_new.saturating_sub(emitted).max(1));
+            let k_run = if !will_continue || suffix_hit { 0 } else { next_k };
 
             // Overlap CommitNonLast on Stages 0..PP-2 with fused post-verify MTP refresh + next draft on Stage PP-1!
             let tdp = std::time::Instant::now();
@@ -1326,9 +1375,11 @@ impl PpTpQwen4 {
             if suffix_hit {
                 pending_drafts = suffix_cont;
                 mtp_kv_has_block0 = false;
+                last_was_suffix = true;
             } else {
                 pending_drafts = mtp_drafts;
                 mtp_kv_has_block0 = true;
+                last_was_suffix = false;
             }
         }
 

@@ -3324,7 +3324,7 @@ LF_DEV void qsc_moe_w2_8lane_o1_impl(const QscMoeArgs& a) {
         __syncthreads();
     }
     int row = (SWAP_GRID ? (int)blockIdx.x : (int)blockIdx.y) * 32 + local_r;
-    if (row >= a.hidden) { lf_pdl_launch(); return; }
+    bool row_ok = (row < a.hidden);
 
     float exp_sc = a.w2_exp_scale ? __ldg(a.w2_exp_scale + exp_id) : 1.f;
     int be, cpb, ppb;
@@ -3333,12 +3333,13 @@ LF_DEV void qsc_moe_w2_8lane_o1_impl(const QscMoeArgs& a) {
     int n_b32 = a.inter >> 5;
     int n_sub16 = a.inter >> 4;
     int k4 = a.inter >> 2;
-    int64_t row_idx = (int64_t)exp_id * a.hidden + row;
+    int64_t row_idx = row_ok ? ((int64_t)exp_id * a.hidden + row) : 0LL;
     const uint8_t* rc = a.w2_codes + row_idx * n_blocks * cpb;
     const uint8_t* rp = a.w2_params + row_idx * n_blocks * ppb;
     const int32_t* mq4_all = (const int32_t*)a.mid_q8;
 
     if constexpr (IS_M1) {
+        if (!row_ok) { lf_pdl_launch(); return; }
         int pid = act_idx;
         float rw = __ldg(a.weights + pid);
         const int32_t* mp = mq4_all + (int64_t)pid * k4;
@@ -3363,6 +3364,7 @@ LF_DEV void qsc_moe_w2_8lane_o1_impl(const QscMoeArgs& a) {
         acc += __shfl_xor_sync(0xffffffffu, acc, 1);
         if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * acc;
     } else if (n_b32 == 8) {
+        if (!row_ok) { lf_pdl_launch(); return; }
         // TP=2 (`inter == 256`): unpack each lane's single 32-elem subblock ONCE into registers & reuse across all routed pairs!
         uint32_t w8[8];
         float dl0, dl1, ml;
@@ -3387,30 +3389,54 @@ LF_DEV void qsc_moe_w2_8lane_o1_impl(const QscMoeArgs& a) {
             if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * acc;
         }
     } else {
-        for (int pos = pos_lo; pos < pos_hi; ++pos) {
-            int pid = __ldg(a.dst2src + pos);
-            float rw = __ldg(a.weights + pid);
-            const int32_t* mp = mq4_all + (int64_t)pid * k4;
-            const float2* mds = a.mid_ds + (int64_t)pid * n_sub16;
-            float acc = 0.f;
-            for (int b32 = glane; b32 < n_b32; b32 += 8) {
-                uint32_t w8[8];
-                float dl0, dl1, ml;
-                qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
-                int s0 = b32 * 2;
-                int4 xlo = __ldg((const int4*)(mp + s0 * 4));
-                int4 xhi = __ldg((const int4*)(mp + s0 * 4 + 4));
-                int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
-                int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
-                float2 d0 = __ldg(mds + s0);
-                float2 d1 = __ldg(mds + s0 + 1);
-                acc = fmaf(dl0 * d0.x, (float)id0, fmaf(dl1 * d1.x, (float)id1, acc));
-                if constexpr (HAS_MIN) acc = fmaf(-ml, d0.y + d1.y, acc);
+        // Weight-reusing 8-lane LPT loop (`inter = 320, 512, 640, ...`): keeps perfect 256B coalescing
+        // AND reads each `w2` weight subblock ONCE across up to 4 routed tokens per expert!
+        __shared__ int s_pids[4];
+        __shared__ float s_rw[4];
+        for (int chunk_lo = pos_lo; chunk_lo < pos_hi; chunk_lo += 4) {
+            int n_p = min(4, pos_hi - chunk_lo);
+            if (tid < n_p) {
+                int pid = __ldg(a.dst2src + chunk_lo + tid);
+                s_pids[tid] = pid;
+                s_rw[tid] = __ldg(a.weights + pid);
             }
-            acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 2);
-            acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-            if (glane == 0) a.partials[(int64_t)pid * a.hidden + row] = rw * acc;
+            __syncthreads();
+            if (row_ok) {
+                float acc[4] = {0.f, 0.f, 0.f, 0.f};
+                for (int b32 = glane; b32 < n_b32; b32 += 8) {
+                    uint32_t w8[8];
+                    float dl0, dl1, ml;
+                    qsc_unpack_b32_dp4a<FMT, SWAP_GRID>(rc, rp, b32, exp_sc, w8, dl0, dl1, ml, (FMT == QSC_FMT_IQ3S) ? s_grid : nullptr);
+                    int s0 = b32 * 2;
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        if (p < n_p) {
+                            int pid = s_pids[p];
+                            const int32_t* mp = mq4_all + (int64_t)pid * k4;
+                            const float2* mds = a.mid_ds + (int64_t)pid * n_sub16;
+                            int4 xlo = __ldg((const int4*)(mp + s0 * 4));
+                            int4 xhi = __ldg((const int4*)(mp + s0 * 4 + 4));
+                            int id0 = __dp4a((int)w8[0], xlo.x, __dp4a((int)w8[1], xlo.y, __dp4a((int)w8[2], xlo.z, __dp4a((int)w8[3], xlo.w, 0))));
+                            int id1 = __dp4a((int)w8[4], xhi.x, __dp4a((int)w8[5], xhi.y, __dp4a((int)w8[6], xhi.z, __dp4a((int)w8[7], xhi.w, 0))));
+                            float2 d0 = __ldg(mds + s0);
+                            float2 d1 = __ldg(mds + s0 + 1);
+                            acc[p] = fmaf(dl0 * d0.x, (float)id0, fmaf(dl1 * d1.x, (float)id1, acc[p]));
+                            if constexpr (HAS_MIN) acc[p] = fmaf(-ml, d0.y + d1.y, acc[p]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    if (p < n_p) {
+                        float v = acc[p];
+                        v += __shfl_xor_sync(0xffffffffu, v, 4);
+                        v += __shfl_xor_sync(0xffffffffu, v, 2);
+                        v += __shfl_xor_sync(0xffffffffu, v, 1);
+                        if (glane == 0) a.partials[(int64_t)s_pids[p] * a.hidden + row] = s_rw[p] * v;
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
     lf_pdl_launch();
@@ -3435,7 +3461,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq4nl_o1_8l_lpt(
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq4xs_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ4XS, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q5k_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q5K, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1s_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1S, false, true>(a); }
-extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q8_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, false, true>(a); }
+extern "C" __global__ __launch_bounds__(256, 3) void qsc_moe_w2_q8_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_Q8, false, true>(a); }
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_iq1m_o1_8l_lpt(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_8lane_o1_impl<QSC_FMT_IQ1M, false, true>(a); }
 
 extern "C" __global__ __launch_bounds__(256, 4) void qsc_moe_w2_q4k_o1(const __grid_constant__ QscMoeArgs a) { qsc_moe_w2_o1_impl<QSC_FMT_Q4K, 4>(a); }

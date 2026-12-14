@@ -454,8 +454,15 @@ LF_DEV void q4_hc_down_q8_impl(const Q4HcArgs& a) {
 
     for (int i16 = tid; i16 < n_u4; i16 += 256) {
         int b32 = i16 >> 1;
-        uint4 wv = __ldg((const uint4*)(rc + (int64_t)i16 * 16));
-        float dl = __half2float(__ushort_as_half(__ldg(rp16 + b32))) * tsc;
+        uint4 wv;
+#if LF_ARCH >= 800
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+            : "=r"(wv.x), "=r"(wv.y), "=r"(wv.z), "=r"(wv.w)
+            : "l"(rc + (int64_t)i16 * 16));
+#else
+        wv = __ldcs((const uint4*)(rc + (int64_t)i16 * 16));
+#endif
+        float dl = __half2float(__ushort_as_half(__ldcs(rp16 + b32))) * tsc;
         if constexpr (EXACT_M || MAX_M <= 4) {
 #pragma unroll
             for (int p = 0; p < MAX_M; ++p) {
@@ -833,13 +840,23 @@ LF_DEV void q4_hc_up_mix_q8_lr320_impl(const Q4HcArgs& a) {
 #pragma unroll
     for (int p = 0; p < MAX_M; ++p) mix[p] = 0.f;
 
+    auto ld256 = [](const void* p) -> uint4 {
+        uint4 v;
+#if LF_ARCH >= 800
+        asm volatile("ld.global.cs.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+#else
+        v = __ldcs((const uint4*)p);
+#endif
+        return v;
+    };
     for (int s = 0; s < a.hc; ++s) {
         int row = s * a.n_embd + col;
         const uint8_t* rc = w_codes + (int64_t)row * 320;
         const uint16_t* rp16 = w_params16 + (int64_t)row * 10;
-        uint4 w0 = __ldcs((const uint4*)(rc + glane * 16));
-        uint4 w1 = __ldcs((const uint4*)(rc + 128 + glane * 16));
-        uint4 w2 = (glane < 4) ? __ldcs((const uint4*)(rc + 256 + glane * 16)) : make_uint4(0u, 0u, 0u, 0u);
+        uint4 w0 = ld256(rc + glane * 16);
+        uint4 w1 = ld256(rc + 128 + glane * 16);
+        uint4 w2 = (glane < 4) ? ld256(rc + 256 + glane * 16) : make_uint4(0u, 0u, 0u, 0u);
         float d0 = __half2float(__ushort_as_half(__ldcs(rp16 + b0))) * tsc;
         float d1 = __half2float(__ushort_as_half(__ldcs(rp16 + b1))) * tsc;
         float d2 = (glane < 4) ? (__half2float(__ushort_as_half(__ldcs(rp16 + b2))) * tsc) : 0.f;

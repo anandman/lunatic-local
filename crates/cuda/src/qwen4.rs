@@ -321,13 +321,55 @@ pub fn default_qwen4_prefill_chunk(tp_size: usize, total_vram_bytes: usize, ctx_
 
 /// Partition `n_layer` trunk layers evenly across `pp_stages` pipeline stages (remainder placed on earlier stages).
 pub fn partition_layers(n_layer: usize, pp_stages: usize) -> Vec<(usize, usize)> {
+    partition_layers_weighted(n_layer, pp_stages, false)
+}
+
+/// VRAM-balanced stage partition: when `has_mtp && pp_stages >= 2 && n_layer >= pp_stages * 2`,
+/// Stage `pp_stages - 1` hosts the full MTP MoE layer + `output.weight` (~1.25 trunk layers of VRAM),
+/// so we account for 1 virtual layer on the last stage and place any extra layer on Stage 1 (avoiding
+/// Stage 0 which holds `embed_w` + Layer-1 `ple_key`/`ple_value`).
+/// Examples:
+/// - `48` layers, `PP=3`, `has_mtp=true` -> `[0..16, 16..33, 33..48]` (`16, 17, 15+MTP` -> fits 6x 3090 @ 256K!)
+/// - `48` layers, `PP=4`, `has_mtp=true` -> `[0..12, 12..25, 25..37, 37..48]` (`12, 13, 12, 11+MTP` -> balanced 8x 3090!)
+/// - `48` layers, `PP=7`, `has_mtp=true` -> `[0..7, 7..14, 14..21, 21..28, 28..35, 35..42, 42..48]` (`7×6 + 6+MTP`)
+pub fn partition_layers_weighted(n_layer: usize, pp_stages: usize, has_mtp: bool) -> Vec<(usize, usize)> {
     let stages = pp_stages.max(1).min(n_layer.max(1));
-    let base = n_layer / stages;
-    let rem = n_layer % stages;
+    let mut counts = vec![0usize; stages];
+    if has_mtp && stages >= 2 && n_layer >= stages * 2 && std::env::var("LUNATIC_PP_UNIFORM").ok().as_deref() != Some("1") {
+        let virt = n_layer + 1;
+        let base = virt / stages;
+        let rem = virt % stages;
+        for s in 0..stages {
+            counts[s] = base;
+        }
+        // Distribute `rem` extra layers starting at Stage 1 (wrapping to 0 if needed, never Stage `stages - 1` unless rem == stages - 1)
+        let mut r_left = rem;
+        for s in 1..stages.saturating_sub(1) {
+            if r_left == 0 {
+                break;
+            }
+            counts[s] += 1;
+            r_left -= 1;
+        }
+        if r_left > 0 {
+            counts[0] += 1;
+            r_left -= 1;
+        }
+        if r_left > 0 {
+            counts[stages - 1] += r_left;
+        }
+        // Remove the 1 virtual MTP layer from the last stage
+        counts[stages - 1] = counts[stages - 1].saturating_sub(1);
+    } else {
+        let base = n_layer / stages;
+        let rem = n_layer % stages;
+        for s in 0..stages {
+            counts[s] = base + usize::from(s < rem);
+        }
+    }
     let mut out = Vec::with_capacity(stages);
     let mut cur = 0usize;
-    for s in 0..stages {
-        let cnt = base + usize::from(s < rem);
+    for cnt in counts {
         out.push((cur, cur + cnt));
         cur += cnt;
     }
@@ -2432,6 +2474,9 @@ impl Q4Scratch {
         qsa_split_k: usize,
         local_vocab: usize,
         mtp_vocab: usize,
+        has_ple_block: bool,
+        has_head_or_mtp: bool,
+        idx_fp16_tc: bool,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
         let e = full_cfg.n_embd as usize;
@@ -2477,7 +2522,17 @@ impl Q4Scratch {
         let mid_elems = (max_rows * top_k * inter).max(top_k * full_inter);
         let sh_elems = (max_rows * sh_inter).max(full_sh_inter);
         let max_logit_rows = max_rows.min(16).max(4);
-        let logits_elems = (max_logit_rows * local_vocab).max(mtp_vocab);
+        let logits_elems = if has_head_or_mtp {
+            (max_logit_rows * local_vocab).max(mtp_vocab)
+        } else {
+            16
+        };
+        let ple_blk_rows = if has_ple_block { max_rows } else { 0 };
+        let idx_scores_bytes = if idx_fp16_tc {
+            (max_rows * max_pool * 2).max(8 * max_pool * 4)
+        } else {
+            max_rows * max_pool * 4
+        };
 
         // `expert_offsets[0..=ne]` + `n_act` + up to `256` LPT active expert IDs (supports 512E top-10!).
         let d_eoff = alloc((n_exp + 2 + 256) * 4)?;
@@ -2495,12 +2550,12 @@ impl Q4Scratch {
             d_res_hc: alloc(max_rows * hc_dim * 4)?,
             d_ple_rows: alloc(max_rows * ple_heads * 4)?,
             d_ple_emb_bf16: alloc(max_rows * pe_dim * 2)?,
-            d_ple_q8: alloc(max_rows * pe_dim)?,
-            d_ple_ds: alloc(max_rows * (pe_dim / 16).max(1) * 8)?,
-            d_ple_key: alloc(max_rows * hc_dim * 4)?,
-            d_ple_val: alloc(max_rows * e * 4)?,
-            d_ple_gated: alloc(max_rows * hc_dim * 4)?,
-            d_ple_normed: alloc(max_rows * hc_dim * 4)?,
+            d_ple_q8: alloc(ple_blk_rows * pe_dim)?,
+            d_ple_ds: alloc(ple_blk_rows * (pe_dim / 16).max(1) * 8)?,
+            d_ple_key: alloc(ple_blk_rows * hc_dim * 4)?,
+            d_ple_val: alloc(ple_blk_rows * e * 4)?,
+            d_ple_gated: alloc(ple_blk_rows * hc_dim * 4)?,
+            d_ple_normed: alloc(ple_blk_rows * hc_dim * 4)?,
             d_xn_f32: alloc(max_rows * hc_dim * 4)?,
             d_xn_bf16: alloc(max_rows * hc_dim * 2)?,
             d_xn_q8: alloc(max_rows * hc_dim)?,
@@ -2531,7 +2586,7 @@ impl Q4Scratch {
             d_gate_buf: alloc(q_buf_elems * 4)?,
             d_idx_q: alloc(max_rows * idx_h * idx_hd * 4)?,
             d_idx_k: alloc(max_rows * idx_hd * 4)?,
-            d_idx_scores: alloc(max_rows * max_pool * 4)?,
+            d_idx_scores: alloc(idx_scores_bytes)?,
             d_idx_sel: alloc(max_rows * top_blk * 4)?,
             d_part_o: alloc(part_o_elems * 4)?,
             d_part_ml: alloc(part_ml_elems * 8)?,
@@ -2640,9 +2695,11 @@ pub struct Qwen4Cuda {
     graph_m1_sample: Option<GraphExec>,
     graph_batch: Option<GraphExec>,
     graph_batch_m2: Option<GraphExec>,
+    graph_batch_m3: Option<GraphExec>,
     graph_batch_m4: Option<GraphExec>,
     graph_batch_sample: Option<GraphExec>,
     graph_batch_sample_m2: Option<GraphExec>,
+    graph_batch_sample_m3: Option<GraphExec>,
     graph_batch_sample_m4: Option<GraphExec>,
     graph_batch_ext: Option<GraphExec>,
     graph_mtp_draft: Option<GraphExec>,
@@ -2653,9 +2710,11 @@ pub struct Qwen4Cuda {
     m1_sample_warmed: bool,
     batch_warmed: bool,
     batch_m2_warmed: bool,
+    batch_m3_warmed: bool,
     batch_m4_warmed: bool,
     batch_sample_warmed: bool,
     batch_sample_m2_warmed: bool,
+    batch_sample_m3_warmed: bool,
     batch_sample_m4_warmed: bool,
     batch_ext_warmed: bool,
     mtp_draft_warmed: bool,
@@ -2998,7 +3057,11 @@ impl Qwen4Cuda {
         let local_cfg = if tp_size == 2 { full_cfg.sharded(2)? } else { full_cfg.clone() };
         let ext_mtp_owned = Self::open_ext_mtp(&g.path, &full_cfg, sc, load_mtp)?;
         let ext_mtp = ext_mtp_owned.as_ref().map(|(mg, msc)| (mg, msc));
-        let layer_ranges = partition_layers(full_cfg.n_layer() as usize, pp_stages);
+        let has_any_mtp = load_mtp
+            && (ext_mtp.is_some()
+                || (full_cfg.nextn_layers > 0
+                    && sc.tensor(&format!("blk.{}.nextn.eh_proj.weight", full_cfg.n_layer())).is_some()));
+        let layer_ranges = partition_layers_weighted(full_cfg.n_layer() as usize, pp_stages, has_any_mtp);
 
         // Initialize CUDA contexts, streams, and kernels for all `pp_stages × tp_size` ranks first.
         let mut stage_ctxs: Vec<Vec<(Device, Sm, Context, Stream, Kernels, usize, usize)>> = Vec::with_capacity(pp_stages);
@@ -3019,8 +3082,26 @@ impl Qwen4Cuda {
             stage_ctxs.push(row);
         }
 
-        // For multi-stage PP, allow up to 1024 tokens/micro-batch (2048 would inflate scratch & pipeline bubble).
-        let pp_max_ch = if pp_stages > 1 { 1024 } else if min_total_vram >= 20 * (1usize << 30) { 2048 } else { 1024 };
+        // Estimate worst-case stage VRAM before choosing `eff_chunk` ONCE globally so EVERY stage uses
+        // the exact same micro-batch size (never desyncing `PpLink` or OOMing a heavier stage!).
+        let (sharded_trunk_bytes_est, replicated_trunk_bytes_est) = qwen4_trunk_vram_split(g, &full_cfg);
+        let max_stage_layers = layer_ranges.iter().map(|(a, b)| b - a).max().unwrap_or(1) as u64;
+        let total_layers_u64 = full_cfg.n_layer().max(1) as u64;
+        let worst_stage_trunk = (sharded_trunk_bytes_est * max_stage_layers / (total_layers_u64 * tp_size as u64))
+            + (replicated_trunk_bytes_est * max_stage_layers / total_layers_u64);
+        let worst_stage_kv = {
+            let n_qsa_stage = (full_cfg.n_qsa_layers() as usize).div_ceil(pp_stages) + usize::from(has_any_mtp);
+            let nkv_loc = local_cfg.head_count_kv as usize;
+            (n_qsa_stage * ctx_len * 2 * nkv_loc * 272) as u64 + (n_qsa_stage * (ctx_len / 4) * 256) as u64
+        };
+        let worst_free_est = (min_free_before as u64).saturating_sub(worst_stage_trunk + worst_stage_kv);
+        let pp_max_ch = if pp_stages > 1 {
+            if worst_free_est >= 2600u64 << 20 { 1024 } else { 512 }
+        } else if min_total_vram >= 20 * (1usize << 30) {
+            2048
+        } else {
+            1024
+        };
         let eff_chunk = chunk.clamp(16, pp_max_ch);
         let max_rows = eff_chunk.max(batch_m.max(4));
         let hc_dim = full_cfg.hc_dim() as usize;
@@ -3132,87 +3213,211 @@ impl Qwen4Cuda {
         };
 
         // Load weights and finish opening all `pp_stages × tp_size` ranks!
-        let mut shared_embed_ref: Option<MemBuffer> = None;
+        // When all PP stages run on distinct physical GPUs, spawn 1 loader thread per PP stage so all
+        // disjoint layer ranges stream concurrently from NVMe/mmap over PCIe (~4-5x faster startup!).
+        let distinct_stage_devs = {
+            let mut seen = std::collections::HashSet::new();
+            stage_devices.iter().flatten().all(|d| seen.insert(d.ordinal()))
+        };
+        let use_parallel_load = pp_stages > 1
+            && distinct_stage_devs
+            && std::env::var("LUNATIC_PARALLEL_LOAD").ok().as_deref() != Some("0");
+
         let mut stages_out: Vec<Vec<Qwen4Cuda>> = Vec::with_capacity(pp_stages);
-        for (s, row) in stage_ctxs.into_iter().enumerate() {
-            let (l0, l1) = layer_ranges[s];
-            let is_first = s == 0;
-            let is_last = s + 1 == pp_stages;
-            let mut stage_ranks = Vec::with_capacity(tp_size);
-            for (r, (dev, sm, ctx, stream, kernels, free_b, _total_b)) in row.into_iter().enumerate() {
-                let global_rank = s * tp_size + r;
-                // When `pp_stages > 1 && want_dist_vram_ple`, Stage 0 receives the FULL assembled `full_pdim` BF16
-                // embedding from `pp_ple_comm` -> `ple_key`/`ple_value` are NOT K-sharded (`ple_sharded = false`).
-                let ple_sharded_k = pp_stages == 1 && tp_size == 2 && want_dist_vram_ple;
-                let w = Qwen4Weights::load_stage(
-                    &ctx,
-                    g,
-                    sc,
-                    &full_cfg,
-                    &local_cfg,
-                    shared_embed_ref.as_ref(),
-                    r,
-                    tp_size,
-                    ple_sharded_k,
-                    load_mtp,
-                    ext_mtp,
-                    l0,
-                    l1,
-                    is_first,
-                    is_last,
-                )?;
-                if shared_embed_ref.is_none() && w.embed_w.is_host_mapped() {
-                    shared_embed_ref = Some(w.embed_w.share_for_context(&ctx, &[])?);
+        if use_parallel_load {
+            // Spawn 1 loader thread per GPU rank (`pp_stages * tp_size`, e.g. 6 threads on PP=3xTP=2!)
+            // so all GPUs stream concurrently over PCIe (~2x faster startup for TP=2!).
+            let mut rank_results: Vec<Option<Result<Qwen4Cuda>>> = (0..world_size).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(world_size);
+                for (s, row) in stage_ctxs.into_iter().enumerate() {
+                    let (l0, l1) = layer_ranges[s];
+                    let is_first = s == 0;
+                    let is_last = s + 1 == pp_stages;
+                    let pp_in_row = std::mem::take(&mut stage_pp_in[s]);
+                    let pp_out_row = std::mem::take(&mut stage_pp_out[s]);
+                    for (r, (dev, sm, ctx, stream, kernels, free_b, _total_b)) in row.into_iter().enumerate() {
+                        let global_rank = s * tp_size + r;
+                        let full_cfg_ref = &full_cfg;
+                        let local_cfg_ref = &local_cfg;
+                        let tp_comm_ref = if tp_size == 2 { Some(&tp_comms[s]) } else { None };
+                        let pp_ple_ref = pp_ple_comm.as_ref();
+                        let host_ple_ref = host_ple_store.as_ref();
+                        let ple_file_ref = ple_file.as_ref();
+                        let pp_in = pp_in_row[r].clone();
+                        let pp_out = pp_out_row[r].clone();
+                        handles.push((
+                            global_rank,
+                            scope.spawn(move || -> Result<Qwen4Cuda> {
+                                ctx.bind()?;
+                                let ple_sharded_k = pp_stages == 1 && tp_size == 2 && want_dist_vram_ple;
+                                let w = Qwen4Weights::load_stage(
+                                    &ctx,
+                                    g,
+                                    sc,
+                                    full_cfg_ref,
+                                    local_cfg_ref,
+                                    None,
+                                    r,
+                                    tp_size,
+                                    ple_sharded_k,
+                                    load_mtp,
+                                    ext_mtp,
+                                    l0,
+                                    l1,
+                                    is_first,
+                                    is_last,
+                                )?;
+                                let has_ple_layer = full_cfg_ref.ple_layer.is_some_and(|pl| (l0..l1).contains(&(pl as usize)));
+                                let rank_ple = if want_dist_vram_ple {
+                                    match ple_file_ref {
+                                        Some(p) => Some(CudaPleStore::upload_vram_shard(&ctx, p, full_cfg_ref, global_rank, world_size)?),
+                                        None => None,
+                                    }
+                                } else if has_ple_layer {
+                                    match host_ple_ref {
+                                        Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
+                                        Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let pp_spec = PpStageSpec {
+                                    stage_idx: s,
+                                    pp_stages,
+                                    layer_start: l0,
+                                    layer_end: l1,
+                                    pp_in,
+                                    pp_out,
+                                    pp_ple: pp_ple_ref.map(|c| c.endpoints[global_rank].clone()),
+                                    global_rank,
+                                    world_size,
+                                };
+                                let tp_ep = tp_comm_ref.map(|c| c.endpoints[r].clone());
+                                Self::finish_open(
+                                    dev,
+                                    sm,
+                                    ctx,
+                                    stream,
+                                    kernels,
+                                    full_cfg_ref.clone(),
+                                    local_cfg_ref.clone(),
+                                    w,
+                                    rank_ple,
+                                    ctx_len,
+                                    eff_chunk,
+                                    batch_m,
+                                    tp_ep,
+                                    pp_spec,
+                                    free_b,
+                                )
+                            }),
+                        ));
+                    }
                 }
-
-                let has_ple_layer = full_cfg.ple_layer.is_some_and(|pl| (l0..l1).contains(&(pl as usize)));
-                let rank_ple = if want_dist_vram_ple {
-                    match ple_file {
-                        Some(ref p) => Some(CudaPleStore::upload_vram_shard(&ctx, p, &full_cfg, global_rank, world_size)?),
-                        None => None,
-                    }
-                } else if has_ple_layer {
-                    match &host_ple_store {
-                        Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
-                        Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                let pp_spec = PpStageSpec {
-                    stage_idx: s,
-                    pp_stages,
-                    layer_start: l0,
-                    layer_end: l1,
-                    pp_in: stage_pp_in[s][r].clone(),
-                    pp_out: stage_pp_out[s][r].clone(),
-                    pp_ple: pp_ple_comm.as_ref().map(|c| c.endpoints[global_rank].clone()),
-                    global_rank,
-                    world_size,
-                };
-                let tp_ep = if tp_size == 2 { Some(tp_comms[s].endpoints[r].clone()) } else { None };
-                let eng = Self::finish_open(
-                    dev,
-                    sm,
-                    ctx,
-                    stream,
-                    kernels,
-                    full_cfg.clone(),
-                    local_cfg.clone(),
-                    w,
-                    rank_ple,
-                    ctx_len,
-                    eff_chunk,
-                    batch_m,
-                    tp_ep,
-                    pp_spec,
-                    free_b,
-                )?;
-                stage_ranks.push(eng);
+                for (gr, h) in handles {
+                    let res = match h.join() {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow!("PP rank {gr} loader thread panicked")),
+                    };
+                    rank_results[gr] = Some(res);
+                }
+            });
+            let mut flat = Vec::with_capacity(world_size);
+            for res in rank_results {
+                flat.push(res.unwrap()?);
             }
-            stages_out.push(stage_ranks);
+            let mut it = flat.into_iter();
+            for _ in 0..pp_stages {
+                let mut row = Vec::with_capacity(tp_size);
+                for _ in 0..tp_size {
+                    row.push(it.next().unwrap());
+                }
+                stages_out.push(row);
+            }
+            g.advise_dontneed();
+            sc.advise_dontneed_all();
+        } else {
+            let mut shared_embed_ref: Option<MemBuffer> = None;
+            for (s, row) in stage_ctxs.into_iter().enumerate() {
+                let (l0, l1) = layer_ranges[s];
+                let is_first = s == 0;
+                let is_last = s + 1 == pp_stages;
+                let mut stage_ranks = Vec::with_capacity(tp_size);
+                for (r, (dev, sm, ctx, stream, kernels, free_b, _total_b)) in row.into_iter().enumerate() {
+                    let global_rank = s * tp_size + r;
+                    let ple_sharded_k = pp_stages == 1 && tp_size == 2 && want_dist_vram_ple;
+                    let w = Qwen4Weights::load_stage(
+                        &ctx,
+                        g,
+                        sc,
+                        &full_cfg,
+                        &local_cfg,
+                        shared_embed_ref.as_ref(),
+                        r,
+                        tp_size,
+                        ple_sharded_k,
+                        load_mtp,
+                        ext_mtp,
+                        l0,
+                        l1,
+                        is_first,
+                        is_last,
+                    )?;
+                    if shared_embed_ref.is_none() && w.embed_w.is_host_mapped() {
+                        shared_embed_ref = Some(w.embed_w.share_for_context(&ctx, &[])?);
+                    }
+
+                    let has_ple_layer = full_cfg.ple_layer.is_some_and(|pl| (l0..l1).contains(&(pl as usize)));
+                    let rank_ple = if want_dist_vram_ple {
+                        match ple_file {
+                            Some(ref p) => Some(CudaPleStore::upload_vram_shard(&ctx, p, &full_cfg, global_rank, world_size)?),
+                            None => None,
+                        }
+                    } else if has_ple_layer {
+                        match &host_ple_store {
+                            Some(CudaPleStore::HostMmap { table }) => Some(CudaPleStore::HostMmap { table: Arc::clone(table) }),
+                            Some(CudaPleStore::HostPread { table }) => Some(CudaPleStore::HostPread { table: Arc::clone(table) }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    let pp_spec = PpStageSpec {
+                        stage_idx: s,
+                        pp_stages,
+                        layer_start: l0,
+                        layer_end: l1,
+                        pp_in: stage_pp_in[s][r].clone(),
+                        pp_out: stage_pp_out[s][r].clone(),
+                        pp_ple: pp_ple_comm.as_ref().map(|c| c.endpoints[global_rank].clone()),
+                        global_rank,
+                        world_size,
+                    };
+                    let tp_ep = if tp_size == 2 { Some(tp_comms[s].endpoints[r].clone()) } else { None };
+                    let eng = Self::finish_open(
+                        dev,
+                        sm,
+                        ctx,
+                        stream,
+                        kernels,
+                        full_cfg.clone(),
+                        local_cfg.clone(),
+                        w,
+                        rank_ple,
+                        ctx_len,
+                        eff_chunk,
+                        batch_m,
+                        tp_ep,
+                        pp_spec,
+                        free_b,
+                    )?;
+                    stage_ranks.push(eng);
+                }
+                stages_out.push(stage_ranks);
+            }
         }
 
         Ok(Qwen4PpBundle {
@@ -3277,26 +3482,24 @@ impl Qwen4Cuda {
         }
         let ctx_aligned = ctx_len.next_multiple_of(4).max(64);
         let (free_now, total_vram) = ctx.mem_info().unwrap_or((0, 0));
-        // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload
-        // (for PP > 1, micro-batch pipelining keeps per-stage chunk compact at <= 512!).
-        let max_ch = if pp.pp_stages > 1 {
-            if free_now >= 2 * (1usize << 30) { 1024 } else { 512 }
-        } else if free_now >= 4 * (1usize << 30) {
-            2048
+        // Only allow `chunk = 2048` when >= 4 GiB free VRAM remains after weight + PLE upload.
+        // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
+        // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
+        let eff_chunk = if pp.pp_stages > 1 {
+            chunk.clamp(16, 1024)
         } else {
-            1024
+            let max_ch = if free_now >= 4 * (1usize << 30) { 2048 } else { 1024 };
+            let auto_ch = if tp_ep.is_none()
+                && chunk == 512
+                && free_now >= 6 * (1usize << 30)
+                && std::env::var("LUNATIC_NO_AUTO_CHUNK").ok().as_deref() != Some("1")
+            {
+                1024
+            } else {
+                chunk
+            };
+            auto_ch.clamp(16, max_ch)
         };
-        let auto_ch = if pp.pp_stages == 1
-            && tp_ep.is_none()
-            && chunk == 512
-            && free_now >= 6 * (1usize << 30)
-            && std::env::var("LUNATIC_NO_AUTO_CHUNK").ok().as_deref() != Some("1")
-        {
-            1024
-        } else {
-            chunk
-        };
-        let eff_chunk = auto_ch.clamp(16, max_ch);
         let m_cap = batch_m.clamp(1, 4);
         let qsa_split_k = default_qsa_split_k(kernels.sm_count);
         let has_mtp = weights.mtp.is_some();
@@ -3340,7 +3543,8 @@ impl Qwen4Cuda {
         let d_gdn_state = DeviceBuffer::alloc(&ctx, n_state_slots * gdn_state_bytes)?;
         let gdn_conv_bytes = (n_gdn * conv_dim * (full_cfg.conv_kernel as usize - 1) * 4).max(16);
         let d_gdn_conv = DeviceBuffer::alloc(&ctx, n_state_slots * gdn_conv_bytes)?;
-        let ple_conv_bytes = (hc_dim * ple_hist * 4).max(16);
+        let has_ple_block = weights.blocks.iter().any(|b| b.ple.is_some());
+        let ple_conv_bytes = if has_ple_block { (hc_dim * ple_hist * 4).max(16) } else { 16 };
         let d_ple_conv = DeviceBuffer::alloc(&ctx, n_state_slots * ple_conv_bytes)?;
 
         let kv_head_u32 = if kv_q8 { 68usize } else { hd / 2 };
@@ -3377,6 +3581,11 @@ impl Qwen4Cuda {
             });
         }
 
+        let idx_fp16_tc = full_cfg.idx_n_head == 4
+            && full_cfg.idx_head_dim == 128
+            && kernels.sm.has_imma_s8()
+            && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0")
+            && std::env::var("LUNATIC_QSA_PAR_TOPK").ok().as_deref() != Some("1");
         let scratch = Q4Scratch::allocate(
             &ctx,
             &full_cfg,
@@ -3387,6 +3596,9 @@ impl Qwen4Cuda {
             qsa_split_k,
             weights.local_vocab,
             mtp_vocab,
+            has_ple_block,
+            weights.head.is_some() || has_mtp,
+            idx_fp16_tc,
         )?;
         let stream_aux = Stream::new(&ctx, 0)?;
         let ple_stream = Stream::new(&ctx, 0)?;
@@ -3451,9 +3663,11 @@ impl Qwen4Cuda {
             graph_m1_sample: None,
             graph_batch: None,
             graph_batch_m2: None,
+            graph_batch_m3: None,
             graph_batch_m4: None,
             graph_batch_sample: None,
             graph_batch_sample_m2: None,
+            graph_batch_sample_m3: None,
             graph_batch_sample_m4: None,
             graph_batch_ext: None,
             graph_mtp_draft: None,
@@ -3479,9 +3693,11 @@ impl Qwen4Cuda {
             m1_sample_warmed: false,
             batch_warmed: false,
             batch_m2_warmed: false,
+            batch_m3_warmed: false,
             batch_m4_warmed: false,
             batch_sample_warmed: false,
             batch_sample_m2_warmed: false,
+            batch_sample_m3_warmed: false,
             batch_sample_m4_warmed: false,
             batch_ext_warmed: false,
             mtp_draft_warmed: false,
@@ -6457,8 +6673,12 @@ impl Qwen4Cuda {
     pub fn step_batch_sampled(&mut self, tokens: &[u32], pos0: usize, cfg: &CudaSampleCfg, rng_seed: u64) -> Result<(usize, Vec<u32>)> {
         let m = tokens.len();
         ensure!(
-            (m == self.batch_m || (m == 2 && self.batch_m >= 2) || (m == 4 && self.can_m4)) && m <= 4,
-            "step_batch_sampled expected m={}, 2, or 4 (<=4), got {}",
+            (m == self.batch_m
+                || (m == 2 && self.batch_m >= 2)
+                || (m == 3 && self.batch_m >= 3)
+                || (m == 4 && self.can_m4))
+                && m <= 4,
+            "step_batch_sampled expected m={}, 2, 3, or 4 (<=4), got {}",
             self.batch_m,
             m
         );
@@ -6486,6 +6706,15 @@ impl Qwen4Cuda {
                     self.batch_sample_m4_warmed = true;
                 } else {
                     self.graph_batch_sample_m4 = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
+                }
+            } else if m == 3 {
+                if let Some(exec) = self.graph_batch_sample_m3.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_sample_m3_warmed {
+                    self.launch_trunk_body_sample_verify(m)?;
+                    self.batch_sample_m3_warmed = true;
+                } else {
+                    self.graph_batch_sample_m3 = try_capture_graph(&self.stream, || self.launch_trunk_body_sample_verify(m))?;
                 }
             } else if let Some(exec) = self.graph_batch_sample_m2.as_ref() {
                 exec.launch(&self.stream)?;
@@ -6929,8 +7158,12 @@ impl Qwen4Cuda {
     pub fn step_batch(&mut self, tokens: &[u32], pos0: usize) -> Result<Vec<u32>> {
         let m = tokens.len();
         ensure!(
-            m == self.batch_m || m == self.ext_m || (m == 2 && self.batch_m >= 2) || (m == 4 && self.can_m4),
-            "step_batch expected {}, 2, 4, or {} tokens, got {}",
+            m == self.batch_m
+                || m == self.ext_m
+                || (m == 2 && self.batch_m >= 2)
+                || (m == 3 && self.batch_m >= 3)
+                || (m == 4 && self.can_m4),
+            "step_batch expected {}, 2, 3, 4, or {} tokens, got {}",
             self.batch_m,
             self.ext_m,
             m
@@ -6968,6 +7201,15 @@ impl Qwen4Cuda {
                     self.batch_m2_warmed = true;
                 } else {
                     self.graph_batch_m2 = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
+                }
+            } else if m == 3 {
+                if let Some(exec) = self.graph_batch_m3.as_ref() {
+                    exec.launch(&self.stream)?;
+                } else if !self.batch_m3_warmed {
+                    self.launch_trunk_body(m, m)?;
+                    self.batch_m3_warmed = true;
+                } else {
+                    self.graph_batch_m3 = try_capture_graph(&self.stream, || self.launch_trunk_body(m, m))?;
                 }
             } else if m == 4 {
                 if let Some(exec) = self.graph_batch_m4.as_ref() {
@@ -7652,6 +7894,10 @@ impl Qwen4Cuda {
         self.weights.mtp.as_ref().is_some_and(|m| m.tp_sharded) && self.tp_ep.is_some()
     }
 
+    pub fn can_m4(&self) -> bool {
+        self.can_m4
+    }
+
     /// Commit verified tokens on a non-last PP stage (advances GDN ring slot + `tok_hist` + `suffix` + prefix KV mask).
     pub fn pp_commit_non_last(&mut self, toks: &[u32], pos: usize) -> Result<()> {
         let n_kept = toks.len();
@@ -7676,8 +7922,8 @@ impl Qwen4Cuda {
             .unwrap_or(5);
         let mut out = [0u32; 4];
         let k = max_k.min(3);
-        let got = self.suffix.try_draft_exact(next_tok, min_len, &mut out[..k]);
-        out[..got].to_vec()
+        let match_len = self.suffix.try_draft_exact(next_tok, min_len, &mut out[..k]);
+        if match_len > 0 { out[..k].to_vec() } else { Vec::new() }
     }
 
     /// Run initial MTP drafting (`k_draft` tokens) on the last PP stage after prefill.
