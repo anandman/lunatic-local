@@ -769,6 +769,7 @@ pub struct Qwen4Gpu {
     mrope_delta: i32,
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
+    cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
 }
@@ -2195,6 +2196,7 @@ impl Qwen4Gpu {
             mrope_delta: 0,
             scratch_res_in: Vec::with_capacity(m_cap * hc_dim),
             scratch_ple_in: Vec::with_capacity(m_cap * ple_dim),
+            cancel_flag: None,
             ple_io_secs: 0.0,
             elide_barriers: true,
         };
@@ -2693,6 +2695,9 @@ impl Qwen4Gpu {
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
 
         while off < prompt.len() {
+            if self.is_cancelled() {
+                bail!("generation cancelled during prefill");
+            }
             let rem = prompt.len() - off;
             let can_use_pf = self.prefill.is_some() && rem >= 8;
             if !can_use_pf {
@@ -2815,6 +2820,16 @@ impl Qwen4Gpu {
         if let Some(ref mut pf) = self.prefill {
             pf.set_chunk_override(cap);
         }
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel_flag = flag;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub fn profile_prefill_at(&mut self, gpu: &Gpu, pos0: usize, n: usize) -> Result<()> {
@@ -3008,6 +3023,9 @@ impl Qwen4Gpu {
 
         let mut pos = 0usize;
         while pos < total {
+            if self.is_cancelled() {
+                bail!("generation cancelled during multimodal prefill");
+            }
             let chunk_n = (total - pos).min(chunk_cap);
             let mut res_in = vec![0.0f32; chunk_n * hc_dim];
             for mi in 0..chunk_n {
@@ -3152,6 +3170,9 @@ impl Qwen4Gpu {
             }
             let mut off = 0usize;
             while off + m <= prompt.len() {
+                if self.is_cancelled() {
+                    bail!("generation cancelled by client");
+                }
                 let slice = &prompt[off..off + m];
                 let (preds, _) = self.step_batch(gpu, slice, pos)?;
                 self.commit_state(gpu, m)?;
@@ -3595,6 +3616,9 @@ impl Qwen4Gpu {
             }
             let mut last_pred = 0u32;
             for (i, &tok) in prompt.iter().enumerate() {
+                if self.is_cancelled() {
+                    bail!("generation cancelled by client");
+                }
                 let p = pos0 + i as u32;
                 let (pred, _) = self.step(gpu, tok, p)?;
                 if let Some(ref df2) = self.dflash2 {

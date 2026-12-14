@@ -778,12 +778,14 @@ impl Qwen4Prefill {
         if let Some(ov) = self.chunk_override {
             return ov.min(self.n_cap);
         }
-        if let Some(ov) = std::env::var("QWEN4_PF_CHUNK")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v >= 8)
-        {
-            return ov.min(self.n_cap);
+        for var in ["QWEN4_PF_CHUNK", "LUNATIC_PREFILL_CHUNK"] {
+            if let Some(ov) = std::env::var(var)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&v| v >= 8)
+            {
+                return ov.min(self.n_cap);
+            }
         }
         self.n_cap
     }
