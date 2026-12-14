@@ -2308,7 +2308,7 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
     int be, cpb, ppb;
     qsc_fmt_geom(FMT, be, cpb, ppb);
     int n_blocks = a.k / be;
-    int n_b128 = a.k >> 7;
+    int n_b128 = (a.k + 127) >> 7;
     int n_sub16 = a.k >> 4;
     int base_mode = a.mode & 0xFF;
     int split_k = max(1, (a.mode >> 8) & 0xFF);
@@ -2348,14 +2348,14 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
             int mg = m_cta + mr;
             int8_t* dx_dst = &s_x[mr][xc16];
 #if LF_ARCH >= 800
-            if (mg < a.m) {
+            if (mg < a.m && k0 < a.k) {
                 uint32_t sa = lf_smem_u32(dx_dst);
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(xq + (int64_t)mg * a.k + k0) : "memory");
             } else {
                 *(uint4*)dx_dst = make_uint4(0u, 0u, 0u, 0u);
             }
 #else
-            *(uint4*)dx_dst = (mg < a.m) ? __ldg((const uint4*)(xq + (int64_t)mg * a.k + k0)) : make_uint4(0u, 0u, 0u, 0u);
+            *(uint4*)dx_dst = (mg < a.m && k0 < a.k) ? __ldg((const uint4*)(xq + (int64_t)mg * a.k + k0)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
         }
 #if LF_ARCH >= 800
@@ -2367,8 +2367,8 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
             int mr = sp * 64 + (tid >> 2);
             int ks = tid & 3;
             int mg_s = m_cta + mr;
-            if (mg_s < a.m) {
-                int s16 = b128 * 8 + ks * 2;
+            int s16 = b128 * 8 + ks * 2;
+            if (mg_s < a.m && s16 < n_sub16) {
                 float2 d0 = __ldg(a.x_q8_ds + (int64_t)mg_s * n_sub16 + s16);
                 s_dx[ks][mr] = qsc_magic_scale_pair(d0.x);
                 if constexpr (HAS_MIN) {
@@ -2383,9 +2383,10 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
         // 2. Unpack `64` weights/thread into `s_w[128][128]` in parallel with `cp.async.cg` DMA!
         {
             int8_t* dst64 = &s_w[nr_w][tk64 * 64];
-            if (r_ok) {
+            int blk64 = b128 * 2 + tk64;
+            if (r_ok && blk64 < (a.k >> 6)) {
                 float dl0, ml0, dl1, ml1;
-                qsc_unpack64_s8<FMT>(w_rc, w_rp, b128 * 2 + tk64, tsc, dst64, dl0, ml0, dl1, ml1);
+                qsc_unpack64_s8<FMT>(w_rc, w_rp, blk64, tsc, dst64, dl0, ml0, dl1, ml1);
                 s_dw[tk64 * 2 + 0][nr_w] = dl0;
                 s_dw[tk64 * 2 + 1][nr_w] = dl1;
                 if constexpr (HAS_MIN) {
@@ -3272,7 +3273,7 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     qsc_fmt_geom(FMT, be, cpb, ppb);
     int n_blocks = a.inter / be;
     int n_sub16 = a.inter >> 4;
-    int n_b128 = a.inter >> 7;
+    int n_b128 = (a.inter + 127) >> 7;
     int64_t rc_stride = (int64_t)n_blocks * cpb;
     int64_t rp_stride = (int64_t)n_blocks * ppb;
 
@@ -3307,26 +3308,40 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
 
         float acc[4][4] = {{0.f}};
         for (int b128 = 0; b128 < n_b128; ++b128) {
+            bool has_hi64 = (b128 * 128 + 64 < a.inter);
             int pid = s_pairs[xr];
             if (pid >= 0) {
                 const int8_t* src0 = a.mid_q8 + (int64_t)pid * a.inter + b128 * 128 + xc16;
 #if LF_ARCH >= 800
-                lf_cp_async_cg_16(&s_x[xr][xc16],      src0);
-                lf_cp_async_cg_16(&s_x[xr][xc16 + 64], src0 + 64);
+                lf_cp_async_cg_16(&s_x[xr][xc16], src0);
+                if (has_hi64) lf_cp_async_cg_16(&s_x[xr][xc16 + 64], src0 + 64);
+                else          *(uint4*)&s_x[xr][xc16 + 64] = make_uint4(0u, 0u, 0u, 0u);
 #else
                 *(uint4*)&s_x[xr][xc16]      = __ldg((const uint4*)src0);
-                *(uint4*)&s_x[xr][xc16 + 64] = __ldg((const uint4*)(src0 + 64));
+                *(uint4*)&s_x[xr][xc16 + 64] = has_hi64 ? __ldg((const uint4*)(src0 + 64)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
-                int s16 = b128 * 8 + xc4 * 2;
-                float2 d0 = __ldg(a.mid_ds + (int64_t)pid * n_sub16 + s16);
-                s_dx[xc4][xr] = qsc_magic_scale_pair(d0.x);
-                if constexpr (HAS_MIN) {
-                    float2 d1 = __ldg(a.mid_ds + (int64_t)pid * n_sub16 + s16 + 1);
-                    if constexpr (SUB16) {
-                        s_sx[xc4 * 2 + 0][xr] = d0.y;
-                        s_sx[xc4 * 2 + 1][xr] = d1.y;
-                    } else {
-                        s_sx[xc4][xr] = d0.y + d1.y;
+                if (has_hi64 || xc4 < 2) {
+                    int s16 = b128 * 8 + xc4 * 2;
+                    float2 d0 = __ldg(a.mid_ds + (int64_t)pid * n_sub16 + s16);
+                    s_dx[xc4][xr] = qsc_magic_scale_pair(d0.x);
+                    if constexpr (HAS_MIN) {
+                        float2 d1 = __ldg(a.mid_ds + (int64_t)pid * n_sub16 + s16 + 1);
+                        if constexpr (SUB16) {
+                            s_sx[xc4 * 2 + 0][xr] = d0.y;
+                            s_sx[xc4 * 2 + 1][xr] = d1.y;
+                        } else {
+                            s_sx[xc4][xr] = d0.y + d1.y;
+                        }
+                    }
+                } else {
+                    s_dx[xc4][xr] = make_float2(0.f, 0.f);
+                    if constexpr (HAS_MIN) {
+                        if constexpr (SUB16) {
+                            s_sx[xc4 * 2 + 0][xr] = 0.f;
+                            s_sx[xc4 * 2 + 1][xr] = 0.f;
+                        } else {
+                            s_sx[xc4][xr] = 0.f;
+                        }
                     }
                 }
             } else {
@@ -3345,7 +3360,22 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
 #if LF_ARCH >= 800
             lf_cp_async_commit();
 #endif
-            if constexpr (FMT == QSC_FMT_Q2K) {
+            if (!has_hi64 && tk64 == 1) {
+                int8_t* dst64 = &s_w[nr_w][64];
+                *(uint4*)(dst64 + 0)  = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)(dst64 + 16) = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)(dst64 + 32) = make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*)(dst64 + 48) = make_uint4(0u, 0u, 0u, 0u);
+                if constexpr (SUB16) {
+                    s_dw[4][nr_w] = 0.f; s_dw[5][nr_w] = 0.f; s_dw[6][nr_w] = 0.f; s_dw[7][nr_w] = 0.f;
+                    if constexpr (HAS_MIN) {
+                        s_mw[4][nr_w] = 0.f; s_mw[5][nr_w] = 0.f; s_mw[6][nr_w] = 0.f; s_mw[7][nr_w] = 0.f;
+                    }
+                } else {
+                    s_dw[2][nr_w] = 0.f; s_dw[3][nr_w] = 0.f;
+                    if constexpr (HAS_MIN) { s_mw[2][nr_w] = 0.f; s_mw[3][nr_w] = 0.f; }
+                }
+            } else if constexpr (FMT == QSC_FMT_Q2K) {
                 float dl0, ml0, dl1, ml1, dl2, ml2, dl3, ml3;
                 qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 0, row_sc, &s_w[nr_w][tk64 * 64 + 0],  dl0, ml0, dl1, ml1);
                 qsc_unpack32_s8_q2k(w_rc, w_rp, b128 * 4 + tk64 * 2 + 1, row_sc, &s_w[nr_w][tk64 * 64 + 32], dl2, ml2, dl3, ml3);

@@ -257,6 +257,9 @@ fn main() -> Result<()> {
                 .map(|v| v as usize)
                 .or_else(|| std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()))
                 .unwrap_or(1);
+            if let Some(pp) = flag_opt("--pp") {
+                std::env::set_var("LUNATIC_PP", pp.to_string());
+            }
             let devices_spec = flag_str("--devices").or_else(|| std::env::var("LUNATIC_DEVICES").ok());
             if let Some(sl) = flag_opt("--slots") {
                 std::env::set_var("LUNATIC_SLOTS", sl.to_string());
