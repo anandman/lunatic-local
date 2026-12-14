@@ -634,7 +634,13 @@ pub(crate) struct MtpW {
     pub w_hc_head_up: DenseW,
 }
 
+struct AttentionBank {
+    kv: Buf,
+    pool: Buf,
+}
+
 struct PrefixSlot {
+    bank: Option<AttentionBank>,
     tokens: Vec<u32>,
     has_mtp: bool,
     has_df2: bool,
@@ -753,6 +759,9 @@ pub struct Qwen4Gpu {
     i_mtp_frame_a: usize,
     i_mtp_argmax: usize,
     // GPU-resident recurrent checkpoints for O(1) ~0.6 ms multi-turn prefix caching
+    i_kv_cache: usize,
+    i_idx_pool: usize,
+    kv_token_bytes: u64,
     prefix_slots: Vec<PrefixSlot>,
     next_prefix_evict: usize,
     gpu_kv_tokens: Vec<u32>,
@@ -772,6 +781,27 @@ pub struct Qwen4Gpu {
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn check_metal_slots(slots: usize, used: u64, heap: u64, per_slot: u64) -> Result<()> {
+    // Same 5% headroom as the CLI budget warning. Don't silently shrink --ctx or --slots.
+    let available = (heap - heap.div_ceil(20)).saturating_sub(used);
+    let fit = available / per_slot;
+    if slots as u64 > fit {
+        bail!("Qwen4 Metal: --slots {slots} exceeds the working set ({fit} fit); reduce --slots or --ctx");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn metal_slot_budget_reserves_working_set_headroom() {
+    // 95% of 1000 bytes less 550 bytes already allocated leaves four slots.
+    assert!(check_metal_slots(4, 550, 1000, 100).is_ok());
+    assert!(check_metal_slots(5, 550, 1000, 100).is_err());
+    assert!(check_metal_slots(2, 1100, 1000, 100).is_err());
+    assert!(check_metal_slots(usize::MAX, 0, 1000, 100).is_err());
 }
 
 impl Qwen4Gpu {
@@ -854,6 +884,17 @@ impl Qwen4Gpu {
         let df2_bs = dflash2.as_ref().map(|d| d.cfg.block_size).unwrap_or(0);
         let m_cap = batch_m.max(1).max(df2_bs);
         let ctx_aligned = ctx.next_multiple_of(4).max(64);
+        #[cfg(target_os = "macos")]
+        let slots = std::env::var("LUNATIC_SLOTS").ok()
+            .map(|s| s.parse::<usize>()).transpose().context("invalid --slots")?.unwrap_or(1);
+        #[cfg(not(target_os = "macos"))]
+        let slots = 1;
+        if slots == 0 {
+            bail!("Qwen4 Metal: --slots must be positive");
+        }
+        if slots > 1 && (want_mtp || dflash2.is_some() || m_cap != 1) {
+            bail!("Qwen4 Metal: --slots > 1 requires --no-draft");
+        }
         let eps = cfg.rms_eps;
         let inv_hc = 1.0f32 / hc as f32;
         let k_exp = cfg.n_expert_used as usize;
@@ -1193,36 +1234,6 @@ impl Qwen4Gpu {
         let qsa_dec_sk = 8usize;
         let i_qsa_part_o = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * hd)?;
         let i_qsa_part_ml = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * 2)?;
-
-        // Allocate GPU-resident recurrent checkpoint slots for ~0.6 ms multi-turn prefix caching!
-        let n_prefix_slots = if ctx_aligned <= 65536 { 3 } else { 2 };
-        let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
-        let idx_tail_bytes = (n_qsa_total * 4 * idx_hd * 2) as u64;
-        let df2_snap_bytes = dflash2.as_ref().map(|d| d.kv_snapshot_bytes());
-        for _ in 0..n_prefix_slots {
-            let i_gdn = alloc_bytes(&mut keep, gpu, gdn_state_bytes as u64)?;
-            let i_gconv = alloc_bytes(&mut keep, gpu, gdn_conv_bytes as u64)?;
-            let i_pconv = alloc_bytes(&mut keep, gpu, ple_conv_bytes as u64)?;
-            let i_mtp_h = alloc_bytes(&mut keep, gpu, (hc_dim * 4) as u64)?;
-            let i_idx_tail = alloc_bytes(&mut keep, gpu, idx_tail_bytes)?;
-            let i_df2_kv = if let Some(nb) = df2_snap_bytes {
-                Some(alloc_bytes(&mut keep, gpu, nb)?)
-            } else {
-                None
-            };
-            prefix_slots.push(PrefixSlot {
-                tokens: Vec::new(),
-                has_mtp: false,
-                has_df2: false,
-                i_gdn,
-                i_gconv,
-                i_pconv,
-                i_mtp_h,
-                i_idx_tail,
-                i_df2_kv,
-                tail_base_slot: 0,
-            });
-        }
 
         let i_frame = alloc_f32(&mut keep, gpu, 8)?;
         let i_res_hc = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
@@ -2125,6 +2136,53 @@ impl Qwen4Gpu {
             (None, None, None, None, Vec::new(), None)
         };
 
+        // Size independent histories only after weights, live state and prefill scratch are resident.
+        let idx_tail_bytes = (n_qsa_total * 4 * idx_hd * 2) as u64;
+        #[cfg(target_os = "macos")]
+        if slots > 1 {
+            let per_slot = keep[i_kv_cache].size + keep[i_idx_pool].size + idx_tail_bytes
+                + (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + hc_dim * 4) as u64;
+            let used = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+            check_metal_slots(slots, used, gpu.device_local_heap_bytes(), per_slot)?;
+            eprintln!("Qwen4 Metal: {slots} serial prompt histories, {:.2} GiB each", per_slot as f64 / (1u64 << 30) as f64);
+        }
+        let n_prefix_slots = if slots > 1 { slots } else if ctx_aligned <= 65536 { 3 } else { 2 };
+        let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
+        let df2_snap_bytes = dflash2.as_ref().map(|d| d.kv_snapshot_bytes());
+        for _ in 0..n_prefix_slots {
+            let i_gdn = alloc_bytes(&mut keep, gpu, gdn_state_bytes as u64)?;
+            let i_gconv = alloc_bytes(&mut keep, gpu, gdn_conv_bytes as u64)?;
+            let i_pconv = alloc_bytes(&mut keep, gpu, ple_conv_bytes as u64)?;
+            let i_mtp_h = alloc_bytes(&mut keep, gpu, (hc_dim * 4) as u64)?;
+            let i_idx_tail = alloc_bytes(&mut keep, gpu, idx_tail_bytes)?;
+            let i_df2_kv = if let Some(nb) = df2_snap_bytes {
+                Some(alloc_bytes(&mut keep, gpu, nb)?)
+            } else {
+                None
+            };
+            let bank = if slots > 1 {
+                Some(AttentionBank {
+                    kv: gpu.alloc(keep[i_kv_cache].size)?,
+                    pool: gpu.alloc(keep[i_idx_pool].size)?,
+                })
+            } else {
+                None
+            };
+            prefix_slots.push(PrefixSlot {
+                bank,
+                tokens: Vec::new(),
+                has_mtp: false,
+                has_df2: false,
+                i_gdn,
+                i_gconv,
+                i_pconv,
+                i_mtp_h,
+                i_idx_tail,
+                i_df2_kv,
+                tail_base_slot: 0,
+            });
+        }
+
         // Boost Metal `MTLResidencySet` hotness of active trunk weights (`keep`) so expert windows stay prioritized!
         let hot_touches: Vec<(&Buf, u32)> = keep.iter().map(|b| (b, 4u32)).collect();
         gpu.note_buf_hotness(&hot_touches, 0);
@@ -2181,6 +2239,9 @@ impl Qwen4Gpu {
             i_mtp_frame,
             i_mtp_frame_a,
             i_mtp_argmax,
+            i_kv_cache,
+            i_idx_pool,
+            kv_token_bytes: (2 * nkv * kv_head_u32 * 4) as u64,
             prefix_slots,
             next_prefix_evict: 0,
             gpu_kv_tokens: Vec::new(),
@@ -2213,6 +2274,35 @@ impl Qwen4Gpu {
     }
 
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
+        self.reset_live(gpu)?;
+        for ps in &mut self.prefix_slots {
+            ps.tokens.clear();
+            ps.has_mtp = false;
+            ps.has_df2 = false;
+        }
+        Ok(())
+    }
+
+    fn banked(&self) -> bool {
+        self.prefix_slots.first().is_some_and(|ps| ps.bank.is_some())
+    }
+
+    fn copy_attention<'a>(&'a self, bank: &'a AttentionBank, len: usize, save: bool, items: &mut Vec<Item<'a>>) {
+        // Layer-major buffers: copy occupied rows only, including the partial index pool.
+        let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
+        for (live, saved, stride, bytes) in [
+            (&self.keep[self.i_kv_cache], &bank.kv, self.ctx as u64 * self.kv_token_bytes, len as u64 * self.kv_token_bytes),
+            (&self.keep[self.i_idx_pool], &bank.pool, self.ctx as u64 / 4 * idx_bytes, len.div_ceil(4) as u64 * idx_bytes),
+        ] {
+            let (src, dst) = if save { (live, saved) } else { (saved, live) };
+            for layer in 0..self.n_qsa_total as u64 {
+                let off = layer * stride;
+                items.push(Item::Copy(src, off, dst, off, bytes));
+            }
+        }
+    }
+
+    fn reset_live(&mut self, gpu: &Gpu) -> Result<()> {
         if let Some(ref mut ple) = self.ple_table {
             ple.finish_prefetch();
         }
@@ -2235,11 +2325,7 @@ impl Qwen4Gpu {
         if let Some(ref df2) = self.dflash2 {
             df2.reset_state(gpu)?;
         }
-        for ps in &mut self.prefix_slots {
-            ps.tokens.clear();
-            ps.has_mtp = false;
-            ps.has_df2 = false;
-        }
+
         Ok(())
     }
 
@@ -2269,8 +2355,7 @@ impl Qwen4Gpu {
         }
     }
 
-    /// Snapshot current live recurrent states (`gdn_state`, `gdn_conv`, `ple_conv`, `mtp_h_in`,
-    /// and the 4-token `idx_raw` tail) into a GPU-resident prefix slot via GPU->GPU copy (~0.6 ms).
+    /// Snapshot recurrent state, the raw index tail and, for independent histories, attention.
     pub fn save_prefix_ckpt(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
         let len = self.tok_hist.len();
         if len < 16 || self.prefix_slots.is_empty() {
@@ -2288,22 +2373,33 @@ impl Qwen4Gpu {
             && self.gpu_df2_kv_tokens.len() >= len
             && self.gpu_df2_kv_tokens[..len] == self.tok_hist[..len];
 
-        // Reuse existing slot if same token prefix, else round-robin evict
-        let slot_idx = self
-            .prefix_slots
-            .iter()
-            .position(|s| s.tokens.len() == len && s.tokens == self.tok_hist)
-            .unwrap_or_else(|| {
+        let slot_idx = if self.banked() {
+            // Oldest first. Extend the longest matching history; otherwise use a free slot or the LRU.
+            let idx = self.prefix_slots.iter().enumerate()
+                .filter(|(_, s)| !s.tokens.is_empty() && self.tok_hist.starts_with(&s.tokens))
+                .max_by_key(|(_, s)| s.tokens.len())
+                .map(|(i, _)| i)
+                .or_else(|| self.prefix_slots.iter().position(|s| s.tokens.is_empty()))
+                .unwrap_or(0);
+            // A failed copy must not leave a stale key on partially overwritten buffers.
+            self.prefix_slots[idx].tokens.clear();
+            idx
+        } else {
+            self.prefix_slots.iter().position(|s| s.tokens == self.tok_hist).unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
                 s
-            });
+            })
+        };
 
         let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
         let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
         let tail_base = ((len & !3) & 4095) as u64;
         let ps = &self.prefix_slots[slot_idx];
         let mut items = Vec::with_capacity(14 + self.n_qsa_total);
+        if let Some(bank) = &ps.bank {
+            self.copy_attention(bank, len, true, &mut items);
+        }
         items.push(Item::Copy(
             &self.keep[self.i_gdn_state],
             (self.live_slot * self.gdn_state_bytes) as u64,
@@ -2351,6 +2447,9 @@ impl Qwen4Gpu {
         ps.has_mtp = mtp_ok;
         ps.has_df2 = df2_ok;
         ps.tail_base_slot = tail_base as u32;
+        if ps.bank.is_some() {
+            self.prefix_slots[slot_idx..].rotate_left(1);
+        }
         Ok(())
     }
 
@@ -2373,7 +2472,7 @@ impl Qwen4Gpu {
             if prompt[..l] != ps.tokens[..l] {
                 continue;
             }
-            if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
+            if ps.bank.is_none() && (self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l]) {
                 continue;
             }
             if need_mtp && (self.gpu_mtp_kv_tokens.len() < l || self.gpu_mtp_kv_tokens[..l] != ps.tokens[..l]) {
@@ -2385,7 +2484,7 @@ impl Qwen4Gpu {
         }
 
         let Some((si, l)) = best else {
-            self.reset_state(gpu)?;
+            if self.banked() { self.reset_live(gpu)?; } else { self.reset_state(gpu)?; }
             return Ok(0);
         };
 
@@ -2398,6 +2497,9 @@ impl Qwen4Gpu {
         let tail_layer_bytes = 4 * idx_hd_bytes;
         let ps = &self.prefix_slots[si];
         let mut items = Vec::with_capacity(14 + self.n_qsa_total);
+        if let Some(bank) = &ps.bank {
+            self.copy_attention(bank, l, false, &mut items);
+        }
         items.push(Item::Copy(&self.keep[ps.i_gdn], 0, &self.keep[self.i_gdn_state], 0, self.gdn_state_bytes as u64));
         items.push(Item::Copy(&self.keep[ps.i_gconv], 0, &self.keep[self.i_gdn_conv], 0, self.gdn_conv_bytes as u64));
         items.push(Item::Copy(&self.keep[ps.i_pconv], 0, &self.keep[self.i_ple_conv], 0, self.ple_conv_bytes as u64));
@@ -2422,7 +2524,12 @@ impl Qwen4Gpu {
         self.live_slot = 0;
         self.tok_hist.clear();
         self.tok_hist.extend_from_slice(&prompt[..l]);
-        self.gpu_kv_tokens.truncate(l);
+        if ps.bank.is_some() {
+            self.gpu_kv_tokens.clone_from(&ps.tokens);
+            self.prefix_slots[si..].rotate_left(1);
+        } else {
+            self.gpu_kv_tokens.truncate(l);
+        }
         if need_mtp {
             self.gpu_mtp_kv_tokens.truncate(l);
             self.mtp_kv_len = l as u32;
@@ -2914,7 +3021,10 @@ impl Qwen4Gpu {
             };
             pos += 1;
         }
-        let _ = self.save_prefix_ckpt(gpu, false);
+        // Clients can reserialize tool calls. Retain the prompt, not the generated suffix.
+        if !self.banked() {
+            let _ = self.save_prefix_ckpt(gpu, false);
+        }
         Ok(stats)
     }
 
