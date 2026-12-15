@@ -628,6 +628,75 @@ fn qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity() -> Re
     Ok(())
 }
 
+/// Eight busy agents must not strip each other's branch anchors: after 4 interleaved rounds each, forking agent 0
+/// back to its round-1 prompt still resumes at (at least) that prompt, with output equal to a cold run.
+#[test]
+fn qwen4_eight_agents_keep_branch_anchors_through_interleaved_rounds() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_eight_agents")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 8)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    let turn = |eng: &mut Qwen4Gpu, prompt: &[u32]| -> Result<(usize, Vec<u32>)> {
+        let hit = eng.restore_prefix_or_reset(&gpu, prompt, false)?;
+        let mut out = Vec::new();
+        eng.generate_stream(&gpu, &prompt[hit..], 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok((hit, out))
+    };
+    let mut hist: Vec<Vec<u32>> = (0..8u32).map(|a| (0..70u32).map(|i| (i * 7 + a * 13 + 1) % 120).collect()).collect();
+    let mut round1: Vec<u32> = Vec::new();
+    for r in 0..4u32 {
+        for a in 0..8usize {
+            let (_, out) = turn(&mut eng, &hist[a])?;
+            if a == 0 && r == 1 {
+                round1 = hist[0].clone();
+            }
+            hist[a].extend_from_slice(&out);
+            hist[a].extend((0..10u32).map(|i| (i * 11 + r * 5 + a as u32) % 120));
+        }
+    }
+    let mut branch = round1.clone();
+    branch.extend((0..10u32).map(|i| (i * 29 + 3) % 120));
+    let (hit, out) = turn(&mut eng, &branch)?;
+    assert!(hit >= round1.len(), "branch from agent 0's round-1 prompt resumed at {hit}, expected >= {}", round1.len());
+    oracle.reset_state(&gpu)?;
+    let mut cold = Vec::new();
+    oracle.generate_stream(&gpu, &branch, 4, None, &mut |t| {
+        cold.push(t);
+        true
+    })?;
+    assert_eq!(out, cold, "branched output diverged from a cold run");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// A second agent sharing a system prefix resumes at the last chunk end inside the shared prefix, not the last
+/// 4-chunk boundary (with chunk 16 and 90 shared tokens: 80, not 64).
+#[test]
+fn qwen4_shared_prefix_resumes_at_last_chunk_end() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_shared_prefix")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 4)?;
+    eng.set_prefill_chunk_cap(Some(16));
+    let shared: Vec<u32> = (0..90u32).map(|i| (i * 7 + 1) % 120).collect();
+    let mut a = shared.clone();
+    a.extend((0..30u32).map(|i| (i * 11 + 2) % 120));
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &a, false)?, 0);
+    eng.generate_stream(&gpu, &a, 4, None, &mut |_| true)?;
+    let mut b = shared.clone();
+    b.extend((0..30u32).map(|i| (i * 23 + 5) % 120));
+    assert_eq!(eng.restore_prefix_or_reset(&gpu, &b, false)?, 80);
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 #[test]
 fn qwen4_q4km_q6k_experts_and_quantized_ple_3way_parity() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3611,6 +3680,74 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
         }
     }
     assert!(accepted > 0, "no draft was accepted: the test never exercised a stop inside an accepted burst");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// History banks start small and grow on demand into fresh storage (copy the bank's own valid rows,
+/// publish at the same index, keep logical sync_from), and every restore across a growth gives cold-run output:
+/// growth on a generated turn past the first capacity edge, another agent overwriting live KV, resume, and a true
+/// fork from the older prompt.
+#[test]
+fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_compact_banks")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 2)?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let full = eng.full_bank_bytes();
+    assert!(eng.history_bank_bytes() * 4 < full, "banks should start small: {} of {full}", eng.history_bank_bytes());
+    let mut cold = |prompt: &[u32]| -> Result<Vec<u32>> {
+        oracle.reset_state(&gpu)?;
+        let mut out = Vec::new();
+        oracle.generate_stream(&gpu, prompt, 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok(out)
+    };
+    let turn = |eng: &mut Qwen4Gpu, prompt: &[u32]| -> Result<(usize, Vec<u32>)> {
+        let hit = eng.restore_prefix_or_reset(&gpu, prompt, false)?;
+        let mut out = Vec::new();
+        eng.generate_stream(&gpu, &prompt[hit..], 4, None, &mut |t| {
+            out.push(t);
+            true
+        })?;
+        Ok((hit, out))
+    };
+    let a1: Vec<u32> = (0..4095u32).map(|i| (i * 7 + 1) % 120).collect();
+    let (_, out_a1) = turn(&mut eng, &a1)?;
+    assert_eq!(out_a1, cold(&a1)?);
+    let b1: Vec<u32> = (0..200u32).map(|i| (i * 13 + 4) % 120).collect();
+    let (_, out_b1) = turn(&mut eng, &b1)?;
+    assert_eq!(out_b1, cold(&b1)?);
+    let mut a2 = a1.clone();
+    a2.extend_from_slice(&out_a1);
+    a2.extend((0..10u32).map(|i| (i * 3 + 2) % 120));
+    let (hit, out_a2) = turn(&mut eng, &a2)?;
+    assert!(hit >= a1.len() + out_a1.len() - 1, "A resumed at {hit}, expected its turn end");
+    assert_eq!(out_a2, cold(&a2)?, "A after growth diverged from cold");
+    let mut fork = a1.clone();
+    fork.extend((0..20u32).map(|i| (i * 29 + 3) % 120));
+    let (hit, out_f) = turn(&mut eng, &fork)?;
+    assert!(hit >= a1.len(), "fork from A's first prompt resumed at {hit}, expected >= {}", a1.len());
+    assert_eq!(out_f, cold(&fork)?, "fork diverged from cold");
+    // Interleave A again, then resume `fork` to prove the evicted-and-grown (`eff_from == 0`) bank restores cleanly!
+    let mut a3 = a2.clone();
+    a3.extend_from_slice(&out_a2);
+    a3.extend((0..8u32).map(|i| (i * 5 + 9) % 120));
+    let (hit_a3, out_a3) = turn(&mut eng, &a3)?;
+    assert!(hit_a3 >= a2.len(), "A turn 3 resumed at {hit_a3}, expected >= {}", a2.len());
+    assert_eq!(out_a3, cold(&a3)?, "A turn 3 diverged from cold");
+    let mut fork2 = fork.clone();
+    fork2.extend_from_slice(&out_f);
+    fork2.extend((0..8u32).map(|i| (i * 17 + 6) % 120));
+    let (hit_f2, out_f2) = turn(&mut eng, &fork2)?;
+    assert!(hit_f2 >= fork.len(), "fork turn 2 resumed at {hit_f2}, expected >= {}", fork.len());
+    assert_eq!(out_f2, cold(&fork2)?, "fork turn 2 from grown evicted bank diverged from cold");
+    assert!(eng.history_bank_bytes() < full, "banks grew to full size: {} of {full}", eng.history_bank_bytes());
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

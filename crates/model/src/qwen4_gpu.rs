@@ -639,6 +639,8 @@ pub(crate) struct MtpW {
 struct AttentionBank {
     kv: Buf,
     pool: Buf,
+    /// Token rows this bank's storage holds (multiple of 4, <= ctx): its layer stride, not its validity.
+    cap: usize,
     tokens: Vec<u32>,
     mtp_kv_len: usize,
     last_prompt_len: usize,
@@ -681,6 +683,52 @@ fn exact_verify() -> bool {
 
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
 /// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
+/// History banks start at this many token rows and grow in steps of it (`QWEN4_FULL_BANKS=1`: full ctx up front).
+const BANK_STEP: usize = 4096;
+/// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
+const BANK_HEADROOM: usize = 8192;
+
+fn full_banks() -> bool {
+    matches!(std::env::var("QWEN4_FULL_BANKS").ok().as_deref(), Some("1") | Some("true"))
+}
+
+fn initial_bank_capacity(ctx: usize) -> usize {
+    if full_banks() { ctx } else { BANK_STEP.min(ctx) & !3 }
+}
+
+fn grown_bank_capacity(need: usize, ctx: usize) -> usize {
+    ((need + BANK_HEADROOM).div_ceil(BANK_STEP) * BANK_STEP).min(ctx).max(need)
+}
+
+/// (kv, pool) bytes for a bank of `cap` rows, scaled from the live caches' full-context sizes.
+fn bank_storage_bytes(full_kv: u64, full_pool: u64, ctx: usize, cap: usize) -> (u64, u64) {
+    if cap >= ctx {
+        return (full_kv, full_pool);
+    }
+    (full_kv / ctx as u64 * cap as u64, full_pool / (ctx as u64 / 4) * (cap as u64 / 4))
+}
+
+/// Bonus recurrent anchors may use up to this much memory (beyond one per bank), still under the 90% heap soft cap.
+const BONUS_ANCHOR_CAP_BYTES: u64 = 6 << 30;
+
+/// Recurrent anchors kept per prompt-history bank (`QWEN4_ANCHORS_PER_SLOT`, default 16): enough for eight busy
+/// agents to keep fork points across a whole multi-turn history.
+fn anchors_per_slot() -> usize {
+    std::env::var("QWEN4_ANCHORS_PER_SLOT").ok().and_then(|s| s.parse().ok()).unwrap_or(16).clamp(1, 64)
+}
+
+/// Even per-owner anchor thinning (default on; `QWEN4_ANCHOR_THIN=0` restores upstream's periodic-first LRU).
+fn anchor_thinning() -> bool {
+    !matches!(std::env::var("QWEN4_ANCHOR_THIN").ok().as_deref(), Some("0") | Some("false"))
+}
+
+/// Periodic prefill anchors at every chunk end by default (`QWEN4_ANCHOR_STRIDE` overrides): prefill already splits
+/// there, so an anchor costs one recurrent-state copy and never changes the floating-point path. A second agent
+/// sharing a long system prefix then resumes within one chunk of where the prefixes part.
+fn anchor_stride(chunk_cap: usize) -> usize {
+    std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
+}
+
 fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
     let target = format!("blk.{n_layer}.nextn.eh_proj.weight");
     let has_mtp_blk = |p: &Path| -> bool {
@@ -2244,10 +2292,14 @@ impl Qwen4Gpu {
             let heap = gpu.device_local_heap_bytes();
             check_metal_slots(slots, used, heap, per_slot)?;
             attn_banks.reserve_exact(slots);
+            let rows = (ctx as usize).next_multiple_of(4).max(64);
+            let cap0 = initial_bank_capacity(rows);
+            let (kv0, pool0) = bank_storage_bytes(keep[i_kv_cache].size, keep[i_idx_pool].size, rows, cap0);
             for _ in 0..slots {
                 attn_banks.push(AttentionBank {
-                    kv: gpu.alloc(keep[i_kv_cache].size)?,
-                    pool: gpu.alloc(keep[i_idx_pool].size)?,
+                    kv: gpu.alloc(kv0)?,
+                    pool: gpu.alloc(pool0)?,
+                    cap: cap0,
                     tokens: Vec::new(),
                     mtp_kv_len: 0,
                     last_prompt_len: 0,
@@ -2258,15 +2310,16 @@ impl Qwen4Gpu {
             // so conversations can branch from earlier turns or periodic 8K boundaries without re-prefilling!
             let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
-            let bonus_room = soft_cap.saturating_sub(used_after_base).min(2560 << 20); // <= 2.5 GiB bonus cap
+            let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
             let bonus_anchors = if anchor_bytes > 0 {
-                ((bonus_room / anchor_bytes) as usize).min(2 * slots).min(24)
+                ((bonus_room / anchor_bytes) as usize).min((anchors_per_slot() - 1) * slots)
             } else {
                 0
             };
             let total_anchors = slots + bonus_anchors;
+            let init_mib = (kv0 + pool0) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "Qwen4: {slots} prompt history banks ({:.2} GiB/bank) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
+                "Qwen4: {slots} prompt history banks (up to {:.2} GiB/bank, starting at {init_mib:.1} MiB / {cap0} rows) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
                 bank_bytes as f64 / (1u64 << 30) as f64,
                 anchor_bytes as f64 / (1u64 << 20) as f64,
             );
@@ -2471,6 +2524,68 @@ impl Qwen4Gpu {
         Ok(None)
     }
 
+    /// Token rows per layer in the live KV cache and index pool (the kernels' `ctx_aligned`).
+    fn ctx_rows(&self) -> usize {
+        (self.ctx as usize).next_multiple_of(4).max(64)
+    }
+
+    /// Bytes all history banks would take at full context (upstream's allocation).
+    pub fn full_bank_bytes(&self) -> u64 {
+        self.attn_banks.len() as u64 * (self.keep[self.i_kv_cache].size + self.keep[self.i_idx_pool].size)
+    }
+
+    /// Bytes the history banks hold now.
+    pub fn history_bank_bytes(&self) -> u64 {
+        self.attn_banks.iter().map(|b| b.kv.size + b.pool.size).sum()
+    }
+
+    /// Grow bank `bi` so it can hold `need` rows: allocate fresh storage off to the side, copy the bank's live prefix
+    /// `[0, preserve_rows)` (all QSA layers incl. MTP, completed index-pool blocks; `0` copies when `preserve_rows == 0`
+    /// on an evicted/fresh bank), and publish at the same index only after the GPU copy succeeds.
+    fn grow_bank(&mut self, gpu: &Gpu, bi: usize, need: usize, preserve_rows: usize) -> Result<()> {
+        let old_cap = self.attn_banks[bi].cap;
+        if need <= old_cap {
+            return Ok(());
+        }
+        let ctx = self.ctx_rows();
+        let new_cap = grown_bank_capacity(need, ctx);
+        let (kv_b, pool_b) =
+            bank_storage_bytes(self.keep[self.i_kv_cache].size, self.keep[self.i_idx_pool].size, ctx, new_cap);
+        let kv = gpu.alloc(kv_b)?;
+        let pool = gpu.alloc(pool_b)?;
+        let rows = preserve_rows.min(self.attn_banks[bi].tokens.len()).min(old_cap);
+        if rows > 0 {
+            let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
+            let old = &self.attn_banks[bi];
+            let mut items = Vec::with_capacity(2 * self.n_qsa_total);
+            for layer in 0..self.n_qsa_total as u64 {
+                items.push(Item::Copy(
+                    &old.kv,
+                    layer * old_cap as u64 * self.kv_token_bytes,
+                    &kv,
+                    layer * new_cap as u64 * self.kv_token_bytes,
+                    rows as u64 * self.kv_token_bytes,
+                ));
+                let blocks = (rows / 4) as u64;
+                if blocks > 0 {
+                    items.push(Item::Copy(
+                        &old.pool,
+                        layer * (old_cap as u64 / 4) * idx_bytes,
+                        &pool,
+                        layer * (new_cap as u64 / 4) * idx_bytes,
+                        blocks * idx_bytes,
+                    ));
+                }
+            }
+            gpu.run_items(&items, 1)?;
+        }
+        let b = &mut self.attn_banks[bi];
+        b.kv = kv;
+        b.pool = pool;
+        b.cap = new_cap;
+        Ok(())
+    }
+
     fn copy_attention_range<'a>(
         &'a self,
         bank: &'a AttentionBank,
@@ -2484,35 +2599,36 @@ impl Qwen4Gpu {
         }
         // Layer-major buffers: copy only `[start_tok..end_tok]` KV rows and `[start_tok/4..end_tok/4]`
         // completed 4-token index-pool blocks (incomplete `< 4` tail lives in `i_idx_tail` -> `i_idx_raw`!).
+        debug_assert!(end_tok <= bank.cap, "bank holds {} rows, copy needs {end_tok}", bank.cap);
         let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
-        let kv_stride = self.ctx as u64 * self.kv_token_bytes;
+        let live_stride = self.ctx_rows() as u64 * self.kv_token_bytes;
+        let bank_stride = bank.cap as u64 * self.kv_token_bytes;
         let kv_off0 = start_tok as u64 * self.kv_token_bytes;
         let kv_bytes = (end_tok - start_tok) as u64 * self.kv_token_bytes;
         if kv_bytes > 0 {
-            let (src, dst) = if save {
-                (&self.keep[self.i_kv_cache], &bank.kv)
-            } else {
-                (&bank.kv, &self.keep[self.i_kv_cache])
-            };
             for layer in 0..self.n_qsa_total as u64 {
-                let off = layer * kv_stride + kv_off0;
-                items.push(Item::Copy(src, off, dst, off, kv_bytes));
+                let (live_off, bank_off) = (layer * live_stride + kv_off0, layer * bank_stride + kv_off0);
+                items.push(if save {
+                    Item::Copy(&self.keep[self.i_kv_cache], live_off, &bank.kv, bank_off, kv_bytes)
+                } else {
+                    Item::Copy(&bank.kv, bank_off, &self.keep[self.i_kv_cache], live_off, kv_bytes)
+                });
             }
         }
         let pool_b0 = (start_tok / 4) as u64;
         let pool_b1 = (end_tok / 4) as u64;
         if pool_b1 > pool_b0 {
-            let pool_stride = (self.ctx as u64 / 4) * idx_bytes;
+            let live_pool_stride = (self.ctx_rows() as u64 / 4) * idx_bytes;
+            let bank_pool_stride = (bank.cap as u64 / 4) * idx_bytes;
             let pool_off0 = pool_b0 * idx_bytes;
             let pool_bytes = (pool_b1 - pool_b0) * idx_bytes;
-            let (src, dst) = if save {
-                (&self.keep[self.i_idx_pool], &bank.pool)
-            } else {
-                (&bank.pool, &self.keep[self.i_idx_pool])
-            };
             for layer in 0..self.n_qsa_total as u64 {
-                let off = layer * pool_stride + pool_off0;
-                items.push(Item::Copy(src, off, dst, off, pool_bytes));
+                let (live_off, bank_off) = (layer * live_pool_stride + pool_off0, layer * bank_pool_stride + pool_off0);
+                items.push(if save {
+                    Item::Copy(&self.keep[self.i_idx_pool], live_off, &bank.pool, bank_off, pool_bytes)
+                } else {
+                    Item::Copy(&bank.pool, bank_off, &self.keep[self.i_idx_pool], live_off, pool_bytes)
+                });
             }
         }
     }
@@ -2599,6 +2715,14 @@ impl Qwen4Gpu {
                     }
                 }
             }
+            // Thin the bank holding the most anchors evenly: drop the anchor whose removal leaves the smallest
+            // span between its neighbours, never the bank's newest. One agent's long prompt can't strip the others,
+            // and each conversation keeps fork points spread over its whole history (branches from older turns).
+            if anchor_thinning() {
+                if let Some(i) = self.thinnest_anchor_in_fullest_bank(&bank_counts) {
+                    return i;
+                }
+            }
             // Protect every active `AttentionBank`'s sole anchor by evicting from multi-anchor banks
             // (or `PendingLive`) first, preferring periodic mid-prefill anchors over turn boundaries!
             if let Some((best_i, _)) = self
@@ -2631,6 +2755,38 @@ impl Qwen4Gpu {
                 self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
                 s
             })
+    }
+
+    /// Evict from the owner (a bank, or all `PendingLive` anchors counted as one provisional owner) holding the most
+    /// anchors. Within it, old periodic anchors go before turn boundaries, and among those the one whose removal
+    /// leaves the smallest span between its neighbours; the owner's latest prompt and latest turn are kept.
+    /// (With many agents, keeping fork points matters more than saving anchors often.)
+    fn thinnest_anchor_in_fullest_bank(&self, bank_counts: &[usize]) -> Option<usize> {
+        let pending = self.prefix_slots.iter().filter(|s| !s.tokens.is_empty() && s.bank == AnchorBank::PendingLive).count();
+        let fullest_bank = (0..bank_counts.len()).filter(|&b| bank_counts[b] >= 2).max_by_key(|&b| bank_counts[b]);
+        let owner = match fullest_bank {
+            Some(bi) if bank_counts[bi] >= pending => AnchorBank::Bank(bi),
+            _ if pending >= 2 => AnchorBank::PendingLive,
+            Some(bi) => AnchorBank::Bank(bi),
+            None => return None,
+        };
+        let mut own: Vec<(usize, usize)> = self
+            .prefix_slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.tokens.is_empty() && s.bank == owner)
+            .map(|(i, s)| (s.tokens.len(), i))
+            .collect();
+        own.sort_unstable();
+        let keep_latest = if own.len() >= 3 { 2 } else { 1 };
+        (0..own.len().saturating_sub(keep_latest))
+            .map(|k| {
+                let prev = if k == 0 { 0 } else { own[k - 1].0 };
+                let s = &self.prefix_slots[own[k].1];
+                ((!s.is_periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
+            })
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, i)| i)
     }
 
     /// Lightweight mid-prefill recurrent anchor (~0.3 ms GPU->GPU copy, zero KV bank copy):
@@ -2805,6 +2961,21 @@ impl Qwen4Gpu {
         } else {
             None
         };
+
+        // Grow the target bank first if it can't hold `len` rows (copying only `[0..eff_from)` so evicted/fresh
+        // banks with `eff_from == 0` do zero dead-row GPU copies); on failure skip this save with every bank,
+        // anchor and live state left as it was.
+        if let Some((bi, sync_from)) = bank_plan {
+            let eff_from = if mtp_ok && self.attn_banks[bi].mtp_kv_len < sync_from {
+                0
+            } else {
+                sync_from
+            };
+            if let Err(e) = self.grow_bank(gpu, bi, len, eff_from) {
+                eprintln!("Qwen4: history bank {bi} could not grow to {len} tokens ({e}); prompt not saved");
+                return Ok(());
+            }
+        }
 
         // Pre-invalidate any bank prefix/anchors that are about to be overwritten so a failed GPU copy
         // can never leave a stale key pointing at partially overwritten buffers.
@@ -3383,7 +3554,7 @@ impl Qwen4Gpu {
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
-        let periodic_stride = (chunk_cap * 4).clamp(64, 8192);
+        let periodic_stride = anchor_stride(chunk_cap);
         let mut last_periodic_pos = pos;
 
         while off < prompt.len() {
