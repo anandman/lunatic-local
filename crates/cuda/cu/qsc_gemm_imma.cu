@@ -2380,18 +2380,36 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
                 if constexpr (HAS_MIN) s_sx[ks][mr] = 0.f;
             }
         }
-        // 2. Unpack `64` weights/thread into `s_w[128][128]` in parallel with `cp.async.cg` DMA!
+        // 2. Load/unpack `64` weights/thread into `s_w[128][128]` in parallel with `cp.async.cg` DMA!
         {
             int8_t* dst64 = &s_w[nr_w][tk64 * 64];
             int blk64 = b128 * 2 + tk64;
             if (r_ok && blk64 < (a.k >> 6)) {
-                float dl0, ml0, dl1, ml1;
-                qsc_unpack64_s8<FMT>(w_rc, w_rp, blk64, tsc, dst64, dl0, ml0, dl1, ml1);
-                s_dw[tk64 * 2 + 0][nr_w] = dl0;
-                s_dw[tk64 * 2 + 1][nr_w] = dl1;
-                if constexpr (HAS_MIN) {
-                    s_mw[tk64 * 2 + 0][nr_w] = ml0;
-                    s_mw[tk64 * 2 + 1][nr_w] = ml1;
+                if constexpr (FMT == QSC_FMT_Q8) {
+                    const uint8_t* src64 = w_rc + (int64_t)blk64 * 64;
+#if LF_ARCH >= 800
+                    lf_cp_async_cg_16(dst64 + 0,  src64 + 0);
+                    lf_cp_async_cg_16(dst64 + 16, src64 + 16);
+                    lf_cp_async_cg_16(dst64 + 32, src64 + 32);
+                    lf_cp_async_cg_16(dst64 + 48, src64 + 48);
+#else
+                    *(uint4*)(dst64 + 0)  = __ldg((const uint4*)(src64 + 0));
+                    *(uint4*)(dst64 + 16) = __ldg((const uint4*)(src64 + 16));
+                    *(uint4*)(dst64 + 32) = __ldg((const uint4*)(src64 + 32));
+                    *(uint4*)(dst64 + 48) = __ldg((const uint4*)(src64 + 48));
+#endif
+                    uint32_t sc2 = __ldg((const uint32_t*)(w_rp + (int64_t)blk64 * 4));
+                    s_dw[tk64 * 2 + 0][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 & 0xFFFFu))) * tsc;
+                    s_dw[tk64 * 2 + 1][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 >> 16))) * tsc;
+                } else {
+                    float dl0, ml0, dl1, ml1;
+                    qsc_unpack64_s8<FMT>(w_rc, w_rp, blk64, tsc, dst64, dl0, ml0, dl1, ml1);
+                    s_dw[tk64 * 2 + 0][nr_w] = dl0;
+                    s_dw[tk64 * 2 + 1][nr_w] = dl1;
+                    if constexpr (HAS_MIN) {
+                        s_mw[tk64 * 2 + 0][nr_w] = ml0;
+                        s_mw[tk64 * 2 + 1][nr_w] = ml1;
+                    }
                 }
             } else {
                 *(uint4*)(dst64 + 0)  = make_uint4(0u, 0u, 0u, 0u);
@@ -2407,6 +2425,7 @@ LF_DEV void qsc_gemm_imma32_128x128_impl(const QscLinearArgs& a) {
             }
         }
 #if LF_ARCH >= 800
+        if constexpr (FMT == QSC_FMT_Q8) lf_cp_async_commit();
         lf_cp_async_wait<0>();
 #endif
         __syncthreads();
@@ -2968,6 +2987,7 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
     __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
+    __shared__ int32_t s_tpf[513];
     union SharedTileEp {
         struct {
             int8_t w[64][144];
@@ -3005,8 +3025,18 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     }
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
+    if (tid == 0) {
+        int acc_t = 0;
+        s_tpf[0] = 0;
+        for (int e = 0; e < a.n_experts; ++e) {
+            acc_t += (s_off[e + 1] - s_off[e] + 31) >> 5;
+            s_tpf[e + 1] = acc_t;
+        }
+    }
+    __syncthreads();
 
-    int inter_base = (int)blockIdx.y * 32;
+    // Swapped grid `[inter_tiles, grid_batches, 1]`: all `inter` tiles of the SAME expert co-reside in L2!
+    int inter_base = (int)blockIdx.x * 32;
     if (inter_base >= a.inter) return;
 
     int be, cpb, ppb;
@@ -3017,16 +3047,16 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
     int64_t rc_stride = (int64_t)n_blocks * cpb;
     int64_t rp_stride = (int64_t)n_blocks * ppb;
 
-    int total_tiles = 0;
-    for (int e = 0; e < a.n_experts; ++e) total_tiles += (s_off[e + 1] - s_off[e] + 31) >> 5;
+    int total_tiles = s_tpf[a.n_experts];
 
-    for (int work_idx = (int)blockIdx.x; work_idx < total_tiles; work_idx += (int)gridDim.x) {
-        int rem = work_idx, exp_id = 0, tile_in_exp = 0;
-        for (int e = 0; e < a.n_experts; ++e) {
-            int nt = (s_off[e + 1] - s_off[e] + 31) >> 5;
-            if (rem < nt) { exp_id = e; tile_in_exp = rem; break; }
-            rem -= nt;
+    for (int work_idx = (int)blockIdx.y; work_idx < total_tiles; work_idx += (int)gridDim.y) {
+        int lo = 0, hi = a.n_experts;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (s_tpf[mid] <= work_idx) lo = mid; else hi = mid;
         }
+        int exp_id = lo;
+        int tile_in_exp = work_idx - s_tpf[exp_id];
         int base_pos = s_off[exp_id] + tile_in_exp * 32;
         int end_pos = min(s_off[exp_id + 1], base_pos + 32);
         int m_cnt = end_pos - base_pos;
@@ -3106,6 +3136,25 @@ LF_DEV void qsc_moe_w13_imma32_impl(const QscMoeArgs& a) {
                 s_dw[tk64 * 4 + 1][nr_w] = dl1;
                 s_dw[tk64 * 4 + 2][nr_w] = dl2;
                 s_dw[tk64 * 4 + 3][nr_w] = dl3;
+            } else if constexpr (FMT == QSC_FMT_Q8) {
+                int blk64 = b128 * 2 + tk64;
+                int8_t* dst64 = &sm.tile.w[nr_w][tk64 * 64];
+                const uint8_t* src64 = w_rc + (int64_t)blk64 * 64;
+#if LF_ARCH >= 800
+                lf_cp_async_cg_16(dst64 + 0,  src64 + 0);
+                lf_cp_async_cg_16(dst64 + 16, src64 + 16);
+                lf_cp_async_cg_16(dst64 + 32, src64 + 32);
+                lf_cp_async_cg_16(dst64 + 48, src64 + 48);
+                lf_cp_async_commit();
+#else
+                *(uint4*)(dst64 + 0)  = __ldg((const uint4*)(src64 + 0));
+                *(uint4*)(dst64 + 16) = __ldg((const uint4*)(src64 + 16));
+                *(uint4*)(dst64 + 32) = __ldg((const uint4*)(src64 + 32));
+                *(uint4*)(dst64 + 48) = __ldg((const uint4*)(src64 + 48));
+#endif
+                uint32_t sc2 = __ldg((const uint32_t*)(w_rp + (int64_t)blk64 * 4));
+                s_dw[tk64 * 2 + 0][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 & 0xFFFFu))) * esc;
+                s_dw[tk64 * 2 + 1][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 >> 16))) * esc;
             } else if constexpr (FMT == QSC_FMT_IQ3S) {
                 float dl0, dl1;
                 qsc_unpack64_s8_iq3s_smem(w_rc, w_rp, b128 * 2 + tk64, esc, s_grid, &sm.tile.w[nr_w][tk64 * 64], dl0, dl1);
@@ -3236,6 +3285,7 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     constexpr int GRID_SZ = (FMT == QSC_FMT_IQ3S) ? 512 : ((FMT == QSC_FMT_IQ3XXS) ? 256 : 1);
     __shared__ uint32_t s_grid[GRID_SZ];
     __shared__ int32_t s_off[513];
+    __shared__ int32_t s_tpf[513];
     __shared__ __align__(128) int8_t s_w[64][144];
     __shared__ __align__(128) int8_t s_x[32][144];
     __shared__ float s_dw[SUB16 ? 8 : 4][64];
@@ -3265,8 +3315,18 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     }
     for (int e = tid; e <= a.n_experts; e += 128) s_off[e] = a.expert_offsets[e];
     __syncthreads();
+    if (tid == 0) {
+        int acc_t = 0;
+        s_tpf[0] = 0;
+        for (int e = 0; e < a.n_experts; ++e) {
+            acc_t += (s_off[e + 1] - s_off[e] + 31) >> 5;
+            s_tpf[e + 1] = acc_t;
+        }
+    }
+    __syncthreads();
 
-    int h_base = (int)blockIdx.y * 64;
+    // Swapped grid `[hidden_tiles, grid_batches, 1]`: all `40` hidden tiles of the SAME expert co-reside in L2!
+    int h_base = (int)blockIdx.x * 64;
     if (h_base >= a.hidden) return;
 
     int be, cpb, ppb;
@@ -3277,16 +3337,16 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
     int64_t rc_stride = (int64_t)n_blocks * cpb;
     int64_t rp_stride = (int64_t)n_blocks * ppb;
 
-    int total_tiles = 0;
-    for (int e = 0; e < a.n_experts; ++e) total_tiles += (s_off[e + 1] - s_off[e] + 31) >> 5;
+    int total_tiles = s_tpf[a.n_experts];
 
-    for (int work_idx = (int)blockIdx.x; work_idx < total_tiles; work_idx += (int)gridDim.x) {
-        int rem = work_idx, exp_id = 0, tile_in_exp = 0;
-        for (int e = 0; e < a.n_experts; ++e) {
-            int nt = (s_off[e + 1] - s_off[e] + 31) >> 5;
-            if (rem < nt) { exp_id = e; tile_in_exp = rem; break; }
-            rem -= nt;
+    for (int work_idx = (int)blockIdx.y; work_idx < total_tiles; work_idx += (int)gridDim.y) {
+        int lo = 0, hi = a.n_experts;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (s_tpf[mid] <= work_idx) lo = mid; else hi = mid;
         }
+        int exp_id = lo;
+        int tile_in_exp = work_idx - s_tpf[exp_id];
         int base_pos = s_off[exp_id] + tile_in_exp * 32;
         int end_pos = min(s_off[exp_id + 1], base_pos + 32);
         int m_cnt = end_pos - base_pos;
@@ -3391,6 +3451,24 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
                 s_dw[tk64 * 4 + 1][nr_w] = dl1;
                 s_dw[tk64 * 4 + 2][nr_w] = dl2;
                 s_dw[tk64 * 4 + 3][nr_w] = dl3;
+            } else if constexpr (FMT == QSC_FMT_Q8) {
+                int blk64 = b128 * 2 + tk64;
+                int8_t* dst64 = &s_w[nr_w][tk64 * 64];
+                const uint8_t* src64 = w_rc + (int64_t)blk64 * 64;
+#if LF_ARCH >= 800
+                lf_cp_async_cg_16(dst64 + 0,  src64 + 0);
+                lf_cp_async_cg_16(dst64 + 16, src64 + 16);
+                lf_cp_async_cg_16(dst64 + 32, src64 + 32);
+                lf_cp_async_cg_16(dst64 + 48, src64 + 48);
+#else
+                *(uint4*)(dst64 + 0)  = __ldg((const uint4*)(src64 + 0));
+                *(uint4*)(dst64 + 16) = __ldg((const uint4*)(src64 + 16));
+                *(uint4*)(dst64 + 32) = __ldg((const uint4*)(src64 + 32));
+                *(uint4*)(dst64 + 48) = __ldg((const uint4*)(src64 + 48));
+#endif
+                uint32_t sc2 = __ldg((const uint32_t*)(w_rp + (int64_t)blk64 * 4));
+                s_dw[tk64 * 2 + 0][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 & 0xFFFFu))) * row_sc;
+                s_dw[tk64 * 2 + 1][nr_w] = __half2float(__ushort_as_half((uint16_t)(sc2 >> 16))) * row_sc;
             } else if constexpr (FMT == QSC_FMT_IQ3S) {
                 float dl0, dl1;
                 qsc_unpack64_s8_iq3s_smem(w_rc, w_rp, b128 * 2 + tk64, row_sc, s_grid, &s_w[nr_w][tk64 * 64], dl0, dl1);
@@ -3412,6 +3490,7 @@ LF_DEV void qsc_moe_w2_imma32_impl(const QscMoeArgs& a) {
                 }
             }
 #if LF_ARCH >= 800
+            if constexpr (FMT == QSC_FMT_Q8) lf_cp_async_commit();
             lf_cp_async_wait<0>();
 #endif
             __syncthreads();

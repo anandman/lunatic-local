@@ -2374,6 +2374,24 @@ impl PinnedStage {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScratchSlice {
+    ptr: u64,
+    len: usize,
+}
+
+impl ScratchSlice {
+    #[inline]
+    fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
 struct Q4Scratch {
     h_tokens: PinnedStage,
     h_frame: PinnedStage,
@@ -2381,6 +2399,9 @@ struct Q4Scratch {
     h_ple_bf16: PinnedStage,
     h_mtp_stage: PinnedStage,
     tmp_ple_rows: Vec<u32>,
+    // Owned backing pools for strictly lifetime-disjoint scratch phases (`HC` / `PLE` / `GDN` / `QSA` / `MoE`).
+    _d_phase_pool: DeviceBuffer,
+    _d_idx_exp_pool: DeviceBuffer,
     d_tokens: DeviceBuffer,
     d_frame: DeviceBuffer,
     d_res_hc: DeviceBuffer,
@@ -2388,10 +2409,10 @@ struct Q4Scratch {
     d_ple_emb_bf16: DeviceBuffer,
     d_ple_q8: DeviceBuffer,
     d_ple_ds: DeviceBuffer,
-    d_ple_key: DeviceBuffer,
-    d_ple_val: DeviceBuffer,
-    d_ple_gated: DeviceBuffer,
-    d_ple_normed: DeviceBuffer,
+    d_ple_key: ScratchSlice,
+    d_ple_val: ScratchSlice,
+    d_ple_gated: ScratchSlice,
+    d_ple_normed: ScratchSlice,
     d_xn_f32: DeviceBuffer,
     d_xn_bf16: DeviceBuffer,
     d_xn_q8: DeviceBuffer,
@@ -2401,47 +2422,47 @@ struct Q4Scratch {
     d_lo_bf16: DeviceBuffer,
     d_lo_q8: DeviceBuffer,
     d_lo_ds: DeviceBuffer,
-    d_hc_gate: DeviceBuffer,
+    d_hc_gate: ScratchSlice,
     d_cur_f32: DeviceBuffer,
     d_cur_bf16: DeviceBuffer,
     d_cur_q8: DeviceBuffer,
     d_cur_ds: DeviceBuffer,
     // GDN / QSA scratch
-    d_qkvz: DeviceBuffer,
+    d_qkvz: ScratchSlice,
     d_ba: DeviceBuffer,
-    d_qkv_silu: DeviceBuffer,
+    d_qkv_silu: ScratchSlice,
     d_gb: DeviceBuffer,
     d_delta_out: DeviceBuffer,
     d_attn_bf16: DeviceBuffer,
     d_attn_q8: DeviceBuffer,
     d_attn_ds: DeviceBuffer,
     d_attn_out: DeviceBuffer, // F32 (`TP=1`) or BF16 (`TP=2`)
-    d_q_gate: DeviceBuffer,
-    d_k_in: DeviceBuffer,
-    d_v_in: DeviceBuffer,
-    d_q_buf: DeviceBuffer,
-    d_gate_buf: DeviceBuffer,
-    d_idx_q: DeviceBuffer,
-    d_idx_k: DeviceBuffer,
-    d_idx_scores: DeviceBuffer,
-    d_idx_sel: DeviceBuffer,
+    d_q_gate: ScratchSlice,
+    d_k_in: ScratchSlice,
+    d_v_in: ScratchSlice,
+    d_q_buf: ScratchSlice,
+    d_gate_buf: ScratchSlice,
+    d_idx_q: ScratchSlice,
+    d_idx_k: ScratchSlice,
+    d_idx_scores: ScratchSlice,
+    d_idx_sel: ScratchSlice,
     d_part_o: DeviceBuffer,
     d_part_ml: DeviceBuffer,
     // MoE + Shared expert scratch
-    d_router: DeviceBuffer,
-    d_exp_ids: DeviceBuffer,
-    d_exp_wts: DeviceBuffer,
+    d_router: ScratchSlice,
+    d_exp_ids: ScratchSlice,
+    d_exp_wts: ScratchSlice,
     d_eoff: DeviceBuffer,
-    d_dst2src: DeviceBuffer,
-    d_mid_q8: DeviceBuffer,
-    d_mid_ds: DeviceBuffer,
-    d_exp_partials: DeviceBuffer,
-    d_sh_gate: DeviceBuffer,
-    d_sh_up: DeviceBuffer,
-    d_sh_bf16: DeviceBuffer,
-    d_sh_q8: DeviceBuffer,
-    d_sh_ds: DeviceBuffer,
-    d_sh_down: DeviceBuffer,
+    d_dst2src: ScratchSlice,
+    d_mid_q8: ScratchSlice,
+    d_mid_ds: ScratchSlice,
+    d_exp_partials: ScratchSlice,
+    d_sh_gate: ScratchSlice,
+    d_sh_up: ScratchSlice,
+    d_sh_bf16: ScratchSlice,
+    d_sh_q8: ScratchSlice,
+    d_sh_ds: ScratchSlice,
+    d_sh_down: ScratchSlice,
     d_moe_bf16_part: DeviceBuffer,
     // Logits & Argmax
     d_logits: DeviceBuffer,
@@ -2477,6 +2498,7 @@ impl Q4Scratch {
         has_ple_block: bool,
         has_head_or_mtp: bool,
         idx_fp16_tc: bool,
+        need_xn_bf16: bool,
     ) -> Result<Self> {
         let alloc = |bytes: usize| DeviceBuffer::alloc(ctx, align256(bytes.max(16)));
         let e = full_cfg.n_embd as usize;
@@ -2533,6 +2555,67 @@ impl Q4Scratch {
         } else {
             max_rows * max_pool * 4
         };
+        let exp_partials_bytes = (max_rows * top_k * e * 4).max(16);
+
+        // Pool 1 (`_d_idx_exp_pool`): `d_idx_scores` (only live between QSA `idx_score` and `idx_topk`)
+        // strictly aliases `d_exp_partials` (used by MoE `w2` and dense Split-K before/after QSA!).
+        let d_idx_exp_pool = alloc(idx_scores_bytes.max(exp_partials_bytes))?;
+        let d_idx_scores = ScratchSlice { ptr: d_idx_exp_pool.ptr(), len: idx_scores_bytes.max(16) };
+        let d_exp_partials = ScratchSlice { ptr: d_idx_exp_pool.ptr(), len: exp_partials_bytes };
+
+        // Pool 2 (`_d_phase_pool`): strictly lifetime-disjoint `HC` / `PLE` / `GDN` / `QSA` / `MoE` scratch!
+        // Reserve `qsa_base` past `launch_mtp_kv_batch`'s `n_kv <= 4` workspace inside `d_qkvz` so
+        // `kv_only` MTP batch updates reading `p_hc_out` never overlap QSA `q_gate/k_in/v_in/q_buf/idx_*`.
+        let mtp_kv_batch_guard = align256(
+            4 * (e * 4 + hc_dim * 4 + hc * 2 * e * 2 + hc * 2 * e + hc * (2 * e / 16).max(1) * 8) + 4096,
+        );
+        let bump = |cur: &mut usize, bytes: usize| -> (usize, usize) {
+            let sz = bytes.max(16);
+            let off = align256(*cur);
+            *cur = off + sz;
+            (off, sz)
+        };
+        let mut p_hc = 0usize;
+        let r_hc_gate = bump(&mut p_hc, max_rows * hc_dim * 4);
+
+        let mut p_ple = 0usize;
+        let r_ple_key = bump(&mut p_ple, ple_blk_rows * hc_dim * 4);
+        let r_ple_val = bump(&mut p_ple, ple_blk_rows * e * 4);
+        let r_ple_gated = bump(&mut p_ple, ple_blk_rows * hc_dim * 4);
+        let r_ple_normed = bump(&mut p_ple, ple_blk_rows * hc_dim * 4);
+
+        let mut p_gdn = 0usize;
+        let r_qkvz = bump(&mut p_gdn, (max_rows * qkvz_dim * 4).max(mtp_kv_batch_guard));
+        let r_qkv_silu = bump(&mut p_gdn, max_rows * conv_dim * 4);
+
+        let mut p_qsa = mtp_kv_batch_guard;
+        let r_q_gate = bump(&mut p_qsa, q_gate_elems * 4);
+        let r_k_in = bump(&mut p_qsa, 2 * kv_in_elems * 4);
+        let r_v_in = bump(&mut p_qsa, kv_in_elems * 4);
+        let r_q_buf = bump(&mut p_qsa, q_buf_elems * 4);
+        let r_gate_buf = bump(&mut p_qsa, q_buf_elems * 4);
+        let r_idx_q = bump(&mut p_qsa, max_rows * idx_h * idx_hd * 4);
+        let r_idx_k = bump(&mut p_qsa, max_rows * idx_hd * 4);
+        let r_idx_sel = bump(&mut p_qsa, max_rows * top_blk * 4);
+
+        let mut p_moe = 0usize;
+        let r_router = bump(&mut p_moe, max_rows * n_exp * 4);
+        let r_exp_ids = bump(&mut p_moe, max_rows * top_k * 4);
+        let r_exp_wts = bump(&mut p_moe, max_rows * top_k * 4);
+        let r_dst2src = bump(&mut p_moe, max_rows * top_k * 4);
+        let r_mid_q8 = bump(&mut p_moe, mid_elems);
+        let r_mid_ds = bump(&mut p_moe, (mid_elems / 16).max(1) * 8);
+        let r_sh_gate = bump(&mut p_moe, 2 * sh_elems * 4);
+        let r_sh_up = bump(&mut p_moe, sh_elems * 4);
+        let r_sh_bf16 = bump(&mut p_moe, sh_elems * 2);
+        let r_sh_q8 = bump(&mut p_moe, sh_elems);
+        let r_sh_ds = bump(&mut p_moe, (sh_elems / 16).max(1) * 8);
+        let r_sh_down = bump(&mut p_moe, max_rows * e * 4);
+
+        let phase_pool_bytes = p_hc.max(p_ple).max(p_gdn).max(p_qsa).max(p_moe);
+        let d_phase_pool = alloc(phase_pool_bytes)?;
+        let base_p = d_phase_pool.ptr();
+        let mk = |(off, len): (usize, usize)| ScratchSlice { ptr: base_p + off as u64, len };
 
         // `expert_offsets[0..=ne]` + `n_act` + up to `256` LPT active expert IDs (supports 512E top-10!).
         let d_eoff = alloc((n_exp + 2 + 256) * 4)?;
@@ -2545,6 +2628,8 @@ impl Q4Scratch {
             h_ple_bf16: PinnedStage::alloc(ctx, align256(max_rows * pe_dim * 2)),
             h_mtp_stage: PinnedStage::alloc(ctx, 64),
             tmp_ple_rows: Vec::with_capacity(max_rows * ple_heads),
+            _d_phase_pool: d_phase_pool,
+            _d_idx_exp_pool: d_idx_exp_pool,
             d_tokens: alloc(max_rows * 4)?,
             d_frame: alloc(16)?,
             d_res_hc: alloc(max_rows * hc_dim * 4)?,
@@ -2552,12 +2637,12 @@ impl Q4Scratch {
             d_ple_emb_bf16: alloc(max_rows * pe_dim * 2)?,
             d_ple_q8: alloc(ple_blk_rows * pe_dim)?,
             d_ple_ds: alloc(ple_blk_rows * (pe_dim / 16).max(1) * 8)?,
-            d_ple_key: alloc(ple_blk_rows * hc_dim * 4)?,
-            d_ple_val: alloc(ple_blk_rows * e * 4)?,
-            d_ple_gated: alloc(ple_blk_rows * hc_dim * 4)?,
-            d_ple_normed: alloc(ple_blk_rows * hc_dim * 4)?,
+            d_ple_key: mk(r_ple_key),
+            d_ple_val: mk(r_ple_val),
+            d_ple_gated: mk(r_ple_gated),
+            d_ple_normed: mk(r_ple_normed),
             d_xn_f32: alloc(max_rows * hc_dim * 4)?,
-            d_xn_bf16: alloc(max_rows * hc_dim * 2)?,
+            d_xn_bf16: alloc(if need_xn_bf16 { max_rows * hc_dim * 2 } else { 16 })?,
             d_xn_q8: alloc(max_rows * hc_dim)?,
             d_xn_ds: alloc(max_rows * (hc_dim / 16) * 8)?,
             d_lo_inj: alloc((max_rows * (lr + hc)).max(4 * (lr + hc)) * 4)?,
@@ -2565,45 +2650,45 @@ impl Q4Scratch {
             d_lo_bf16: alloc(max_rows * lr * 2)?,
             d_lo_q8: alloc(max_rows * lr)?,
             d_lo_ds: alloc(max_rows * (lr / 16).max(1) * 8)?,
-            d_hc_gate: alloc(max_rows * hc_dim * 4)?,
+            d_hc_gate: mk(r_hc_gate),
             d_cur_f32: alloc(max_rows * e * 4)?,
             d_cur_bf16: alloc(max_rows * e * 2)?,
             d_cur_q8: alloc(max_rows * e)?,
             d_cur_ds: alloc(max_rows * (e / 16) * 8)?,
-            d_qkvz: alloc(max_rows * qkvz_dim * 4)?,
+            d_qkvz: mk(r_qkvz),
             d_ba: alloc(max_rows * 2 * nv * 4)?,
-            d_qkv_silu: alloc(max_rows * conv_dim * 4)?,
+            d_qkv_silu: mk(r_qkv_silu),
             d_gb: alloc(max_rows * 2 * nv * 4)?,
             d_delta_out: alloc(max_rows * val_dim * 4)?,
             d_attn_bf16: alloc(attn_dim_max * 2)?,
             d_attn_q8: alloc(attn_dim_max)?,
             d_attn_ds: alloc((attn_dim_max / 16).max(1) * 8)?,
             d_attn_out: alloc(max_rows * e * 4)?,
-            d_q_gate: alloc(q_gate_elems * 4)?,
-            d_k_in: alloc(2 * kv_in_elems * 4)?,
-            d_v_in: alloc(kv_in_elems * 4)?,
-            d_q_buf: alloc(q_buf_elems * 4)?,
-            d_gate_buf: alloc(q_buf_elems * 4)?,
-            d_idx_q: alloc(max_rows * idx_h * idx_hd * 4)?,
-            d_idx_k: alloc(max_rows * idx_hd * 4)?,
-            d_idx_scores: alloc(idx_scores_bytes)?,
-            d_idx_sel: alloc(max_rows * top_blk * 4)?,
+            d_q_gate: mk(r_q_gate),
+            d_k_in: mk(r_k_in),
+            d_v_in: mk(r_v_in),
+            d_q_buf: mk(r_q_buf),
+            d_gate_buf: mk(r_gate_buf),
+            d_idx_q: mk(r_idx_q),
+            d_idx_k: mk(r_idx_k),
+            d_idx_scores,
+            d_idx_sel: mk(r_idx_sel),
             d_part_o: alloc(part_o_elems * 4)?,
             d_part_ml: alloc(part_ml_elems * 8)?,
-            d_router: alloc(max_rows * n_exp * 4)?,
-            d_exp_ids: alloc(max_rows * top_k * 4)?,
-            d_exp_wts: alloc(max_rows * top_k * 4)?,
+            d_router: mk(r_router),
+            d_exp_ids: mk(r_exp_ids),
+            d_exp_wts: mk(r_exp_wts),
             d_eoff,
-            d_dst2src: alloc(max_rows * top_k * 4)?,
-            d_mid_q8: alloc(mid_elems)?,
-            d_mid_ds: alloc((mid_elems / 16).max(1) * 8)?,
-            d_exp_partials: alloc(max_rows * top_k * e * 4)?,
-            d_sh_gate: alloc(2 * sh_elems * 4)?,
-            d_sh_up: alloc(sh_elems * 4)?,
-            d_sh_bf16: alloc(sh_elems * 2)?,
-            d_sh_q8: alloc(sh_elems)?,
-            d_sh_ds: alloc((sh_elems / 16).max(1) * 8)?,
-            d_sh_down: alloc(max_rows * e * 4)?,
+            d_dst2src: mk(r_dst2src),
+            d_mid_q8: mk(r_mid_q8),
+            d_mid_ds: mk(r_mid_ds),
+            d_exp_partials,
+            d_sh_gate: mk(r_sh_gate),
+            d_sh_up: mk(r_sh_up),
+            d_sh_bf16: mk(r_sh_bf16),
+            d_sh_q8: mk(r_sh_q8),
+            d_sh_ds: mk(r_sh_ds),
+            d_sh_down: mk(r_sh_down),
             d_moe_bf16_part: alloc(max_rows * e * 2)?,
             d_logits: alloc(logits_elems * 4)?,
             d_am_vals: alloc((max_logit_rows * 64).max(2048) * 4)?,
@@ -3087,16 +3172,25 @@ impl Qwen4Cuda {
         let (sharded_trunk_bytes_est, replicated_trunk_bytes_est) = qwen4_trunk_vram_split(g, &full_cfg);
         let max_stage_layers = layer_ranges.iter().map(|(a, b)| b - a).max().unwrap_or(1) as u64;
         let total_layers_u64 = full_cfg.n_layer().max(1) as u64;
+        // Exclude host-mapped `token_embd.weight` & Stage-last `output.weight` from interior-stage weight estimate.
         let worst_stage_trunk = (sharded_trunk_bytes_est * max_stage_layers / (total_layers_u64 * tp_size as u64))
             + (replicated_trunk_bytes_est * max_stage_layers / total_layers_u64);
         let worst_stage_kv = {
-            let n_qsa_stage = (full_cfg.n_qsa_layers() as usize).div_ceil(pp_stages) + usize::from(has_any_mtp);
+            let n_qsa_stage = (full_cfg.n_qsa_layers() as usize).div_ceil(pp_stages);
             let nkv_loc = local_cfg.head_count_kv as usize;
             (n_qsa_stage * ctx_len * 2 * nkv_loc * 272) as u64 + (n_qsa_stage * (ctx_len / 4) * 256) as u64
         };
         let worst_free_est = (min_free_before as u64).saturating_sub(worst_stage_trunk + worst_stage_kv);
+        // With lifetime-aliased `Q4Scratch` (`_d_phase_pool` + `_d_idx_exp_pool`), `chunk=1024` adds only
+        // ~189 MiB over `chunk=512` while DOUBLING `512`-expert `IMMA.16832` tile fill (`+45%` 250K prefill!).
         let pp_max_ch = if pp_stages > 1 {
-            if worst_free_est >= 2600u64 << 20 { 1024 } else { 512 }
+            if full_cfg.n_expert >= 512 && worst_free_est >= 2200u64 << 20 {
+                2048
+            } else if worst_free_est >= 128u64 << 20 {
+                1024
+            } else {
+                512
+            }
         } else if min_total_vram >= 20 * (1usize << 30) {
             2048
         } else {
@@ -3486,7 +3580,7 @@ impl Qwen4Cuda {
         // For multi-stage PP (`pp_stages > 1`), EVERY stage MUST use the identical `chunk` chosen
         // globally in `open_pp_tp` (never clamp per-stage based on local `free_now` or stages desync!).
         let eff_chunk = if pp.pp_stages > 1 {
-            chunk.clamp(16, 1024)
+            chunk.clamp(16, 2048)
         } else {
             let max_ch = if free_now >= 4 * (1usize << 30) { 2048 } else { 1024 };
             let auto_ch = if tp_ep.is_none()
@@ -3584,8 +3678,17 @@ impl Qwen4Cuda {
         let idx_fp16_tc = full_cfg.idx_n_head == 4
             && full_cfg.idx_head_dim == 128
             && kernels.sm.has_imma_s8()
-            && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0")
-            && std::env::var("LUNATIC_QSA_PAR_TOPK").ok().as_deref() != Some("1");
+            && std::env::var("LUNATIC_QSA_IDX_TC").ok().as_deref() != Some("0");
+        let need_xn_bf16 = weights
+            .blocks
+            .iter()
+            .any(|b| b.w_hc_attn_down.canonical != Canonical::Q8 || b.w_hc_ffn_down.canonical != Canonical::Q8)
+            || weights.head.as_ref().is_some_and(|h| h.w_out_hc_down.canonical != Canonical::Q8)
+            || weights.mtp.as_ref().is_some_and(|m| {
+                m.block.w_hc_attn_down.canonical != Canonical::Q8
+                    || m.block.w_hc_ffn_down.canonical != Canonical::Q8
+                    || m.w_hc_head_down.canonical != Canonical::Q8
+            });
         let scratch = Q4Scratch::allocate(
             &ctx,
             &full_cfg,
@@ -3599,6 +3702,7 @@ impl Qwen4Cuda {
             has_ple_block,
             weights.head.is_some() || has_mtp,
             idx_fp16_tc,
+            need_xn_bf16,
         )?;
         let stream_aux = Stream::new(&ctx, 0)?;
         let ple_stream = Stream::new(&ctx, 0)?;
@@ -4780,7 +4884,15 @@ impl Qwen4Cuda {
                 // whereas `d_kv_cache` vs `d_mtp_kv_cache` uses `kv_layer_idx` (`*qsa_idx` for trunk, `0` for MTP)!
                 let max_pool = (self.ctx_cap / 4) as u32;
                 let use_idx_fast = std::env::var("LUNATIC_QSA_IDX_FAST").ok().as_deref() != Some("0");
-                let use_par_topk = std::env::var("LUNATIC_QSA_PAR_TOPK").ok().as_deref() == Some("1")
+                // Auto-enable 32-CTA parallel FP16 top-K (`use_par_topk`) for `m <= 4` on long contexts
+                // (`ctx >= 65536` / `max_pool >= 16384`), eliminating single-CTA top-K serialization (`+13%` @ 250K!).
+                let par_topk_env = std::env::var("LUNATIC_QSA_PAR_TOPK").ok();
+                let want_par_topk = match par_topk_env.as_deref() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => max_pool >= 16_384,
+                };
+                let use_par_topk = want_par_topk
                     && use_idx_fast
                     && !kv_only
                     && m <= 4
@@ -5383,14 +5495,21 @@ impl Qwen4Cuda {
         Ok(())
     }
 
-    fn launch_trunk_body_profiled(&self, m: usize, compute_head_tail_rows: usize, tag: &str) -> Result<()> {
+    fn launch_trunk_body_profiled(
+        &self,
+        m: usize,
+        compute_head_tail_rows: usize,
+        allow_dma: bool,
+        skip_ple_scatter: bool,
+        tag: &str,
+    ) -> Result<()> {
         let mut prof: Vec<(&'static str, Event, Event)> = Vec::with_capacity(420);
         let ev_tot0 = Event::new_timed(&self.ctx)?;
         ev_tot0.record(&self.stream)?;
         if let Some(ep) = &self.tp_ep {
             ep.launch_begin_step(&self.kernels, &self.stream)?;
         }
-        self.launch_stage_entry(m, false, false)?;
+        self.launch_stage_entry(m, allow_dma, skip_ple_scatter)?;
         let chain_hc = self.tp_ep.is_some() && std::env::var("LUNATIC_HC_CHAIN").ok().as_deref() != Some("0");
         let n_blk = self.weights.blocks.len();
         for (il, blk) in self.weights.blocks.iter().enumerate() {
@@ -5421,7 +5540,7 @@ impl Qwen4Cuda {
             )?;
         }
         if let Some(ref pp_out) = self.pp.pp_out {
-            pp_out.launch_push_f32(&self.kernels, &self.stream, self.scratch.d_res_hc.ptr(), m * self.full_cfg.hc_dim() as usize, false)?;
+            pp_out.launch_push_f32(&self.kernels, &self.stream, self.scratch.d_res_hc.ptr(), m * self.full_cfg.hc_dim() as usize, allow_dma)?;
         } else if compute_head_tail_rows > 0 {
             let ev_h0 = Event::new_timed(&self.ctx)?;
             ev_h0.record(&self.stream)?;
@@ -6505,7 +6624,7 @@ impl Qwen4Cuda {
             && pos == prof_pos
             && self.tp_ep.as_ref().map_or(true, |ep| ep.rank == 0);
         if prof_now {
-            self.launch_trunk_body_profiled(1, 1, "step_m1")?;
+            self.launch_trunk_body_profiled(1, 1, false, false, "step_m1")?;
         } else if use_graph {
             if let Some(exec) = self.graph_m1.as_ref() {
                 exec.launch(&self.stream)?;
@@ -7182,7 +7301,7 @@ impl Qwen4Cuda {
             && pos0 < prof_pos + m
             && self.tp_ep.as_ref().map_or(true, |ep| ep.rank == 0);
         if prof_now {
-            self.launch_trunk_body_profiled(m, m, "step_batch")?;
+            self.launch_trunk_body_profiled(m, m, false, false, "step_batch")?;
         } else if use_graph {
             if m == self.batch_m {
                 if let Some(exec) = self.graph_batch.as_ref() {
@@ -7475,7 +7594,7 @@ impl Qwen4Cuda {
                 && take >= 64
                 && self.tp_ep.as_ref().map_or(true, |e| e.rank == 0);
             if prof_pf {
-                self.launch_trunk_body_profiled(take, usize::from(is_last), "prefill")?;
+                self.launch_trunk_body_profiled(take, usize::from(is_last), self.pp.pp_stages > 1, skip_ple, "prefill")?;
             } else {
                 self.launch_trunk_body_ex(take, usize::from(is_last), self.pp.pp_stages > 1, skip_ple)?;
             }
