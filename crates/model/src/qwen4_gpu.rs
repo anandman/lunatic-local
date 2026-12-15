@@ -14,7 +14,7 @@ use crate::burst_draft::{BurstProposal, ShadowBurstDrafter, SpecGovernor};
 use crate::inkling_gpu::SpecStats;
 use crate::qwen4::{default_ple_path, PleTable, Qwen4Config};
 use crate::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Qwen4DFlash2Gpu};
-use crate::qwen4_prefill::{Qwen4Prefill, PF_CHUNK};
+use crate::qwen4_prefill::{pf_ncap, safe_idx_ring_chunk, Qwen4Prefill, PF_CHUNK};
 use crate::sample::{accept_or_resample_f32, sample as sample_logits, Rng, SampleCfg};
 use anyhow::{anyhow, bail, Context, Result};
 use gguf::Gguf;
@@ -906,7 +906,7 @@ impl Qwen4Gpu {
             None
         };
         let dflash2 = if let Some(ref dp) = df2_path {
-            match Qwen4DFlash2Gpu::open(dp, g, sc, gpu, PF_CHUNK.max(batch_m).max(8)) {
+            match Qwen4DFlash2Gpu::open(dp, g, sc, gpu, pf_ncap().max(batch_m).max(8)) {
                 Ok(df) => Some(df),
                 Err(err) => {
                     eprintln!("qwen4: warning: failed to load DFlash2 drafter {}: {err:#}", dp.display());
@@ -3343,7 +3343,7 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = rem.min(chunk_cap);
+            let chunk_n = safe_idx_ring_chunk(pos, rem.min(chunk_cap));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -3682,7 +3682,7 @@ impl Qwen4Gpu {
             if self.is_cancelled() {
                 bail!("generation cancelled during multimodal prefill");
             }
-            let chunk_n = (total - pos).min(chunk_cap);
+            let chunk_n = safe_idx_ring_chunk(pos, (total - pos).min(chunk_cap));
             let mut res_in = vec![0.0f32; chunk_n * hc_dim];
             for mi in 0..chunk_n {
                 let emb_sl = &all_embs[(pos + mi) * e..(pos + mi + 1) * e];
