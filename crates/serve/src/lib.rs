@@ -1304,6 +1304,17 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
+    /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
+    /// Only Metal/Vulkan Qwen4 keeps a queryable prefix cache; elsewhere the whole prompt counts.
+    pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, nd), .. } = &self.backend {
+            let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
+            return ids.len() - q4.reusable_prefix_len_with_mtp(ids, use_mtp).min(ids.len());
+        }
+        ids.len()
+    }
+
     /// Generate up to `max_new` tokens, returning `(generated_count, cached_prefix_tokens)`.
     pub fn chat_tokens_with_opts(
         &mut self,
@@ -1616,10 +1627,71 @@ pub struct QueuedGenReq {
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub enqueued_at: std::time::Instant,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+}
+
+/// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
+/// request at a time on Metal Qwen4, so a short tool return otherwise waits behind every earlier request's whole
+/// prefill and decode. Ranking only reorders; it never changes a request's tokens. Optional
+/// `LUNATIC_QUEUE_MAX_WAIT_SECS` bounds how long a large cold request can wait under a continuous stream of short turns.
+pub fn queue_policy_sjf() -> bool {
+    std::env::var("LUNATIC_QUEUE")
+        .map(|v| v.eq_ignore_ascii_case("sjf"))
+        .unwrap_or(false)
+}
+
+fn queue_max_wait() -> Option<std::time::Duration> {
+    std::env::var("LUNATIC_QUEUE_MAX_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|&s| s.is_finite() && s > 0.0)
+        .map(std::time::Duration::from_secs_f64)
+}
+
+/// Index of the request to run next: the least uncached work, ties to the earliest queued.
+pub fn pick_next(uncached: &[usize]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (**u, *i)).map(|(i, _)| i)
+}
+
+/// Index of the request to run next with an optional `max_wait` starvation bound: if any queued request has
+/// waited at least `max_wait`, promote the earliest-queued overdue request; otherwise run `pick_next(uncached)`.
+pub fn pick_next_aged(
+    uncached: &[usize],
+    waited: &[std::time::Duration],
+    max_wait: Option<std::time::Duration>,
+) -> Option<usize> {
+    if let Some(mw) = max_wait {
+        if let Some(i) = waited.iter().take(uncached.len()).position(|&w| w >= mw) {
+            return Some(i);
+        }
+    }
+    pick_next(uncached)
+}
+
+/// Pop the next live request: drops already-cancelled/disconnected entries first, then pops the front (FIFO)
+/// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
+/// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
+fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
+    let mut q = queue.lock().unwrap();
+    q.retain(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire));
+    if !sjf || q.len() < 2 {
+        return q.pop_front();
+    }
+    let now = std::time::Instant::now();
+    let uncached: Vec<usize> = q
+        .iter()
+        .map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) })
+        .collect();
+    let waited: Vec<std::time::Duration> = q
+        .iter()
+        .map(|r| now.saturating_duration_since(r.enqueued_at))
+        .collect();
+    let i = pick_next_aged(&uncached, &waited, queue_max_wait())?;
+    q.remove(i)
 }
 
 /// Drain `queue` continuously:
@@ -1693,7 +1765,7 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let item = queue.lock().unwrap().pop_front().unwrap();
+            let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
@@ -2058,5 +2130,35 @@ pub fn drain_generation_queue(
                 active = next_active;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_order_tests {
+    use super::{pick_next, pick_next_aged};
+    use std::time::Duration;
+
+    #[test]
+    fn least_uncached_goes_first() {
+        assert_eq!(pick_next(&[30_000, 1_200, 9_000]), Some(1));
+    }
+
+    #[test]
+    fn ties_go_to_the_earliest_queued() {
+        assert_eq!(pick_next(&[500, 500, 800]), Some(0));
+    }
+
+    #[test]
+    fn empty_queue_picks_nothing() {
+        assert_eq!(pick_next(&[]), None);
+    }
+
+    #[test]
+    fn max_wait_promotes_earliest_overdue_request() {
+        let uncached = [33_000, 800, 1_500];
+        let waited = [Duration::from_secs(125), Duration::from_secs(2), Duration::from_secs(130)];
+        assert_eq!(pick_next_aged(&uncached, &waited, None), Some(1));
+        assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(180))), Some(1));
+        assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(120))), Some(0));
     }
 }

@@ -957,6 +957,7 @@ fn enqueue_prepared(
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
         cancel,
+        enqueued_at: std::time::Instant::now(),
         max_new,
         sample,
         stops: prepared.stops,

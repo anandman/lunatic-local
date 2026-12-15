@@ -2959,10 +2959,26 @@ impl Qwen4Gpu {
         Ok(())
     }
 
+    /// Tokens of `prompt` a restore would reuse right now (CPU only; what `restore_prefix_or_reset` would pick).
+    /// The server ranks queued requests by `prompt.len() - reusable_prefix_len_with_mtp(prompt, use_mtp)`.
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        let need_mtp = self.dflash2.is_none() && self.has_mtp && self.batch_m >= 2;
+        self.reusable_prefix_len_with_mtp(prompt, need_mtp)
+    }
+
+    pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
+        self.best_prefix(prompt, need_mtp).map(|(_, l)| l).unwrap_or(0)
+    }
+
     /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
     /// on exact prompt retries when prompt-end logits are cached), or cold-reset if no prefix matches.
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], need_mtp: bool) -> Result<usize> {
         self.clear_restored_exact();
+        let best = self.best_prefix(prompt, need_mtp);
+        self.restore_best(gpu, prompt, need_mtp, best)
+    }
+
+    fn best_prefix(&self, prompt: &[u32], need_mtp: bool) -> Option<(usize, usize)> {
         let need_df2 = self.dflash2.is_some();
         let mut best: Option<(usize, usize)> = None; // (slot_idx, len)
         for (si, ps) in self.prefix_slots.iter().enumerate() {
@@ -3006,7 +3022,11 @@ impl Qwen4Gpu {
                 best = Some((si, l));
             }
         }
+        best
+    }
 
+    fn restore_best(&mut self, gpu: &Gpu, prompt: &[u32], need_mtp: bool, best: Option<(usize, usize)>) -> Result<usize> {
+        let need_df2 = self.dflash2.is_some();
         let Some((si, l)) = best else {
             if self.banked() { self.reset_live(gpu)?; } else { self.reset_state(gpu)?; }
             return Ok(0);
