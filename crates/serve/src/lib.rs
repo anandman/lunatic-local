@@ -1632,6 +1632,46 @@ pub struct QueuedGenReq {
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
+    pub agent: String,
+}
+
+/// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
+/// milliseconds, tokens generated. `gone`: nobody was reading any more (the client left, or the handler matched a
+/// text stop), so the run stopped at its next prefill chunk or token.
+pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
+                 gone: bool) -> String {
+    let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+    let gone = if gone { " gone=1" } else { "" };
+    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms}{gone}")
+}
+
+/// A queued request whose client left before it ran: skipped, no work done.
+pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
+    format!("lunatic: dropped {unix_ms} agent={agent} prompt={prompt} (client gone before it ran)")
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod done_line_tests {
+    use super::{done_line, dropped_line};
+
+    #[test]
+    fn counts_and_milliseconds_only() {
+        assert_eq!(done_line(17, "chat-a", 21_103, 21_007, Some(310), 46, 1_150, false),
+                   "lunatic: done 17 agent=chat-a prompt=21103 cached=21007 first_ms=310 gen=46 total_ms=1150");
+        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5, false), "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5");
+    }
+
+    #[test]
+    fn a_cut_off_caller_is_visible() {
+        assert_eq!(done_line(17, "summarizer", 4_000, 0, None, 0, 2_400, true),
+                   "lunatic: done 17 agent=summarizer prompt=4000 cached=0 first_ms=- gen=0 total_ms=2400 gone=1");
+        assert_eq!(dropped_line(17, "summarizer", 900), "lunatic: dropped 17 agent=summarizer prompt=900 (client gone before it ran)");
+    }
 }
 
 /// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
@@ -1672,12 +1712,28 @@ pub fn pick_next_aged(
     pick_next(uncached)
 }
 
-/// Pop the next live request: drops already-cancelled/disconnected entries first, then pops the front (FIFO)
+/// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
+/// prompt length for the `dropped` log line.
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize)> {
+    let mut gone = Vec::new();
+    q.retain(|r| {
+        let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
+        if !live {
+            gone.push((r.agent.clone(), r.ids.len()));
+        }
+        live
+    });
+    gone
+}
+
+/// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops the front (FIFO)
 /// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
 /// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
 fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    q.retain(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire));
+    for (agent, n) in prune_gone(&mut q) {
+        eprintln!("{}", dropped_line(unix_ms(), &agent, n));
+    }
     if !sjf || q.len() < 2 {
         return q.pop_front();
     }
@@ -1767,6 +1823,7 @@ pub fn drain_generation_queue(
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
             let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 continue;
             }
             #[cfg(feature = "vulkan")]
@@ -1778,6 +1835,10 @@ pub fn drain_generation_queue(
             let tx = item.tx;
             let cancel = item.cancel;
             if let Some((prompt_str, img_bytes_list)) = item.mm {
+                let t_run = std::time::Instant::now();
+                let mut first_tok: Option<u128> = None;
+                let mut n_gen = 0usize;
+                let mut mm_prompt_toks = item.ids.len();
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -1787,10 +1848,14 @@ pub fn drain_generation_queue(
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
+                        + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
                         }
+                        first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                        n_gen += 1;
                         if tx.send(t).is_err() {
                             cancel.store(true, std::sync::atomic::Ordering::Release);
                             return false;
@@ -1798,18 +1863,35 @@ pub fn drain_generation_queue(
                         true
                     })
                 })();
+                let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+                eprintln!(
+                    "{}",
+                    done_line(
+                        unix_ms(),
+                        &item.agent,
+                        mm_prompt_toks,
+                        0,
+                        first_tok,
+                        n_gen,
+                        t_run.elapsed().as_millis(),
+                        gone,
+                    )
+                );
                 #[cfg(feature = "vulkan")]
                 if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                     q4.set_cancel_flag(None);
                 }
                 if let Err(e) = res {
-                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
+                    if !gone {
                         eprintln!("multimodal chat error: {e:#}");
                     }
                 }
                 continue;
             }
-            if let Ok((_, cached)) = eng.chat_tokens_with_opts(
+            let t_run = std::time::Instant::now();
+            let mut first_tok: Option<u128> = None;
+            let mut n_gen = 0usize;
+            let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
                 sample_ref,
@@ -1819,13 +1901,19 @@ pub fn drain_generation_queue(
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
+                    first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                    n_gen += 1;
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
                         return false;
                     }
                     true
                 },
-            ) {
+            );
+            let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis(), gone));
+            if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
                     c_out.store(cached, std::sync::atomic::Ordering::Release);
                 }
@@ -2135,8 +2223,41 @@ pub fn drain_generation_queue(
 
 #[cfg(test)]
 mod queue_order_tests {
-    use super::{pick_next, pick_next_aged};
+    use super::{pick_next, pick_next_aged, prune_gone, QueuedGenReq};
+    use std::sync::{atomic::AtomicBool, Arc};
     use std::time::Duration;
+
+    fn req(agent: &str, n: usize) -> (QueuedGenReq, tokio::sync::mpsc::UnboundedReceiver<u32>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = QueuedGenReq {
+            ids: vec![1; n],
+            mm: None,
+            prediction_tokens: None,
+            shadow_views: Vec::new(),
+            cached_out: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now(),
+            max_new: 8,
+            sample: None,
+            stops: Vec::new(),
+            tx,
+            agent: agent.into(),
+        };
+        (r, rx)
+    }
+
+    #[test]
+    fn pruning_reports_each_request_whose_client_left() {
+        let (a, _ra) = req("chat-a", 10);
+        let (b, rb) = req("summarizer", 900);
+        let (c, _rc) = req("checker", 30);
+        drop(rb); // b's client disconnected
+        c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
+        let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
+        assert_eq!(prune_gone(&mut q), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].agent, "chat-a");
+    }
 
     #[test]
     fn least_uncached_goes_first() {

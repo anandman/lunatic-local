@@ -174,6 +174,8 @@ struct SrvCtx {
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
+    /// When this server started serving (unix ms), reported by `/health`.
+    started_ms: u128,
 }
 
 impl SrvCtx {
@@ -203,6 +205,7 @@ impl SrvCtx {
             default_effort,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
+            started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
     }
 }
@@ -258,7 +261,54 @@ pub fn format_models_list(
     })
 }
 
+/// One stderr line per POST, so an operator can tell who used the server and when (no request content).
+fn access_line(unix_ms: u128, path: &str, caller: &str) -> String {
+    format!("lunatic: request {unix_ms} {path} agent={caller}")
+}
+
+/// The caller's name: the header named by `LUNATIC_AGENT_HEADER` if set and present, else its user-agent. Whitespace
+/// and control characters (incl. ANSI escapes) become `_`, capped at 128 chars, so a name can't forge or corrupt logs.
+fn caller_name(named: Option<&str>, user_agent: Option<&str>) -> String {
+    named
+        .or(user_agent)
+        .unwrap_or("-")
+        .chars()
+        .take(128)
+        .map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c })
+        .collect()
+}
+
+fn agent_header_from(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+}
+
+fn agent_header() -> &'static Option<String> {
+    static H: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    H.get_or_init(|| agent_header_from(std::env::var("LUNATIC_AGENT_HEADER").ok()))
+}
+
+tokio::task_local! {
+    /// The caller of the request being handled, for the queue's per-request `done` line.
+    static REQUEST_AGENT: String;
+}
+
+/// `/health`: `started_ms` changes on every restart (prompt caches empty), so a client can tell it restarted.
+fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
+    json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
+}
+
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let h = req.headers();
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let caller = caller_name(agent_header().as_deref().and_then(get), get("user-agent"));
+    if req.method() == hyper::Method::POST {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("{}", access_line(now, req.uri().path(), &caller));
+    }
+    REQUEST_AGENT.scope(caller, handle_request(ctx, req)).await
+}
+
+async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let content_type = req
@@ -278,11 +328,7 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         Err(_) => Bytes::new(),
     };
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(json!({
-            "status": "ok",
-            "model": ctx.model_name,
-            "vision": ctx.supports_vision,
-        }))),
+        ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
         ("GET", "/v1/models") => Ok(full_json(format_models_list(
             &ctx.model_name,
             ctx.created,
@@ -962,6 +1008,7 @@ fn enqueue_prepared(
         sample,
         stops: prepared.stops,
         tx,
+        agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
     });
     if ctx
         .worker_active
@@ -2477,5 +2524,39 @@ async fn decisions_systemone(
                 .unwrap())
         }
         Err(e) => Ok(decision_err_resp(e)),
+    }
+}
+
+#[cfg(test)]
+mod access_log_tests {
+    use super::{access_line, agent_header_from, caller_name, health_body};
+
+    #[test]
+    fn names_the_caller_by_the_configured_header_then_user_agent() {
+        assert_eq!(caller_name(Some("summarizer"), Some("node")), "summarizer");
+        assert_eq!(caller_name(None, Some("curl/8.7")), "curl/8.7");
+        assert_eq!(caller_name(None, None), "-");
+        assert_eq!(access_line(1_700, "/v1/chat/completions", "chat-a"), "lunatic: request 1700 /v1/chat/completions agent=chat-a");
+    }
+
+    #[test]
+    fn a_caller_name_cannot_break_the_line() {
+        assert_eq!(caller_name(Some("a b\nlunatic: request 9 /y agent=z"), None), "a_b_lunatic:_request_9_/y_agent=z");
+        assert_eq!(caller_name(Some("agent\x1b[31mred"), None), "agent_[31mred");
+        assert_eq!(caller_name(Some(&"x".repeat(200)), None).len(), 128);
+    }
+
+    #[test]
+    fn the_caller_header_is_opt_in() {
+        assert_eq!(agent_header_from(None), None);
+        assert_eq!(agent_header_from(Some(" ".into())), None);
+        assert_eq!(agent_header_from(Some("X-Agent".into())), Some("x-agent".into()));
+    }
+
+    #[test]
+    fn health_carries_the_start_time_so_a_restart_is_visible() {
+        let h = health_body("m", false, 1_797_350_000_123);
+        assert_eq!(h["status"], "ok");
+        assert_eq!(h["started_ms"], 1_797_350_000_123u64);
     }
 }
