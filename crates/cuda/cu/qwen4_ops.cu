@@ -3752,6 +3752,69 @@ LF_DEV uint4 q4_warp_load_kv256_h8(const uint32_t* head_src, int lane, bool kv_q
     return make_uint4(h0, h1, h2, h3);
 }
 
+// 4-row MLP burst loader for `hd == 256` KV (`F16` or `Q8_0`): issues ALL 4 rows' scale + code loads
+// BEFORE any `__shfl_sync` or dequant so GDDR6X latency overlaps 4x across all 4 selected tokens!
+LF_DEV void q4_warp_load_4x_kv256_h8(
+    const uint32_t* base,
+    int64_t slot_stride,
+    const uint32_t (&kp_arr)[4],
+    int wid,
+    int lane,
+    int n_valid,
+    bool kv_q8,
+    uint16_t (&s_kv)[16][264]
+) {
+    if (!kv_q8) {
+        uint4 v[4];
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            int kr = step * 4 + wid;
+            v[step] = (kr < n_valid)
+                ? __ldg(((const uint4*)(base + (int64_t)kp_arr[step] * slot_stride)) + lane)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+#pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            *(uint4*)&s_kv[step * 4 + wid][lane * 8] = v[step];
+        }
+        return;
+    }
+    uint32_t sw[4];
+    uint2 pk[4];
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        int kr = step * 4 + wid;
+        if (kr < n_valid) {
+            const uint32_t* hs = base + (int64_t)kp_arr[step] * slot_stride;
+            sw[step] = (lane < 4) ? __ldg(hs + lane) : 0u;
+            pk[step] = __ldg(((const uint2*)(hs + 4)) + lane);
+        } else {
+            sw[step] = 0u;
+            pk[step] = make_uint2(0u, 0u);
+        }
+    }
+    int blk = lane >> 2;
+    int src_lane = blk >> 1;
+    bool hi_s = (blk & 1) != 0;
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+        int kr = step * 4 + wid;
+        if (kr < n_valid) {
+            uint32_t pair_u = __shfl_sync(0xffffffffu, sw[step], src_lane);
+            float2 f2 = q4_unpack_half2(pair_u);
+            float d = hi_s ? f2.y : f2.x;
+            uint2 pk2 = pk[step];
+            uint32_t h0 = q4_pack_half2((float)(int8_t)(pk2.x & 0xFFu) * d, (float)(int8_t)((pk2.x >> 8) & 0xFFu) * d);
+            uint32_t h1 = q4_pack_half2((float)(int8_t)((pk2.x >> 16) & 0xFFu) * d, (float)(int8_t)((pk2.x >> 24) & 0xFFu) * d);
+            uint32_t h2 = q4_pack_half2((float)(int8_t)(pk2.y & 0xFFu) * d, (float)(int8_t)((pk2.y >> 8) & 0xFFu) * d);
+            uint32_t h3 = q4_pack_half2((float)(int8_t)((pk2.y >> 16) & 0xFFu) * d, (float)(int8_t)((pk2.y >> 24) & 0xFFu) * d);
+            *(uint4*)&s_kv[kr][lane * 8] = make_uint4(h0, h1, h2, h3);
+        } else {
+            *(uint4*)&s_kv[kr][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    }
+}
+
 LF_DEV uint32_t q4_pack_bf16x2(float a, float b) {
     __nv_bfloat162 h2 = __floats2bfloat162_rn(a, b);
     return *(const uint32_t*)&h2;
@@ -4175,16 +4238,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_prefill_sparse_tc(co
     for (int dt = 0; dt < 4; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.f;
 
     auto process_tile16 = [&](const uint32_t (&kp_arr)[4], int n_valid) {
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            int kr = step * 4 + wid;
-            if (kr < n_valid) {
-                uint32_t kp = kp_arr[step];
-                *(uint4*)&s_kv[kr][lane * 8] = q4_warp_load_kv256_h8(k_base + (int64_t)kp * slot_stride, lane, kv_q8);
-            } else {
-                *(uint4*)&s_kv[kr][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+        q4_warp_load_4x_kv256_h8(k_base, slot_stride, kp_arr, wid, lane, n_valid, kv_q8, s_kv);
         __syncthreads();
 
         float s_acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -4202,17 +4256,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_prefill_sparse_tc(co
         s_s[wid][8 + g][2 * t + 1] = s_acc[3];
         __syncthreads();
 
-        // Wave 3B: Overlap V load into `s_kv` with softmax (`s_s -> s_p, s_ms, s_alpha`): zero conflict, -1 barrier/tile!
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            int kr = step * 4 + wid;
-            if (kr < n_valid) {
-                uint32_t kp = kp_arr[step];
-                *(uint4*)&s_kv[kr][lane * 8] = q4_warp_load_kv256_h8(v_base + (int64_t)kp * slot_stride, lane, kv_q8);
-            } else {
-                *(uint4*)&s_kv[kr][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+        // Wave 3B: Overlap 4x-MLP V load into `s_kv` with softmax (`s_s -> s_p, s_ms, s_alpha`): zero conflict!
+        q4_warp_load_4x_kv256_h8(v_base, slot_stride, kp_arr, wid, lane, n_valid, kv_q8, s_kv);
         int h_loc = wid * 2 + (lane >> 4);
         int kt = lane & 15;
         float sc = (kt < n_valid)
@@ -4410,16 +4455,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_prefill_sparse_tc_gq
             o[qg][dt][0] = o[qg][dt][1] = o[qg][dt][2] = o[qg][dt][3] = 0.f;
 
     auto process_tile16 = [&](const uint32_t (&kp_arr)[4], int n_valid) {
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            int kr = step * 4 + wid;
-            if (kr < n_valid) {
-                uint32_t kp = kp_arr[step];
-                *(uint4*)&s_kv[kr][lane * 8] = q4_warp_load_kv256_h8(k_base + (int64_t)kp * slot_stride, lane, kv_q8);
-            } else {
-                *(uint4*)&s_kv[kr][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+        q4_warp_load_4x_kv256_h8(k_base, slot_stride, kp_arr, wid, lane, n_valid, kv_q8, s_kv);
         __syncthreads();
 
         float s_acc0[4] = {0.f, 0.f, 0.f, 0.f};
@@ -4444,17 +4480,8 @@ extern "C" __global__ __launch_bounds__(128, 4) void q4_qsa_prefill_sparse_tc_gq
         s_s[wid][8 + g][8 + 2 * t + 1]  = s_acc1[3];
         __syncthreads();
 
-        // Overlap V load into `s_kv` with online softmax across all 16 Q-head slots (`2` passes of 8 heads)
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            int kr = step * 4 + wid;
-            if (kr < n_valid) {
-                uint32_t kp = kp_arr[step];
-                *(uint4*)&s_kv[kr][lane * 8] = q4_warp_load_kv256_h8(v_base + (int64_t)kp * slot_stride, lane, kv_q8);
-            } else {
-                *(uint4*)&s_kv[kr][lane * 8] = make_uint4(0u, 0u, 0u, 0u);
-            }
-        }
+        // Overlap 4x-MLP V load into `s_kv` with online softmax across all 16 Q-head slots (`2` passes of 8 heads)
+        q4_warp_load_4x_kv256_h8(v_base, slot_stride, kp_arr, wid, lane, n_valid, kv_q8, s_kv);
         int kt = lane & 15;
 #pragma unroll
         for (int qg = 0; qg < 2; ++qg) {

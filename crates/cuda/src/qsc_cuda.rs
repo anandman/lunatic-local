@@ -1877,8 +1877,8 @@ impl QscMoeExperts {
             }
         } else {
             let grid_batches = total_pairs.clamp(32, 256) as u32;
-            let g13 = [grid_batches, (self.inter as u32).div_ceil(32), 1];
-            let g2 = [grid_batches, (self.hidden as u32).div_ceil(64), 1];
+            let n13_tiles = (self.inter as u32).div_ceil(32);
+            let n2_tiles = (self.hidden as u32).div_ceil(64);
             let use_hmma = x_bf16_ptr != 0 && kernels.sm.has_imma_s8();
             let has_imma32 = kernels.sm.has_imma_s8();
             // Live RTX 5060 Ti A/B: grouped MoE NVFP4 is weight-BW bound when average tokens/expert < 64
@@ -1935,6 +1935,9 @@ impl QscMoeExperts {
                 Canonical::Nvfp4 => "qsc_moe_w2_nvfp4_imma",
                 _ => "qsc_moe_w2_imma",
             };
+            // Swapped `[n_tiles, grid_batches, 1]` for `_imma32` keeps all N-tiles of each expert co-resident in L2!
+            let g13 = if k13.ends_with("_imma32") { [n13_tiles, grid_batches, 1] } else { [grid_batches, n13_tiles, 1] };
+            let g2 = if k2.ends_with("_imma32") { [n2_tiles, grid_batches, 1] } else { [grid_batches, n2_tiles, 1] };
             unsafe {
                 kernels.launch(k13, &LaunchConfig::new(g13, [128, 1, 1], stream), &mut ma)?;
                 kernels.launch(k2, &LaunchConfig::new(g2, [128, 1, 1], stream), &mut ma)?;
