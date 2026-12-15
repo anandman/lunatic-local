@@ -740,6 +740,13 @@ extern "C" LmtlPipeline* lmtl_pipeline_create(
             [fcv setConstantValue:&val type:MTLDataTypeUInt atIndex:cid];
         }
         opts.preprocessorMacros = macros;
+        {
+            // LUNATIC_MTL_MATH=safe|relaxed compiles every kernel in that math mode (default: fast). Exact MTP verify
+            // needs safe: fast math lets M=1 and M=2 kernels reassociate differently.
+            const char* mm = getenv("LUNATIC_MTL_MATH");
+            if (mm && strcmp(mm, "safe") == 0) { opts.mathMode = MTLMathModeSafe; }
+            else if (mm && strcmp(mm, "relaxed") == 0) { opts.mathMode = MTLMathModeRelaxed; }
+        }
 
         NSError* err = nil;
         id<MTLLibrary> lib = [dev->device newLibraryWithSource:src options:opts error:&err];

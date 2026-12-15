@@ -237,6 +237,8 @@ struct QuantCtx {
     /// Pre-built `[1, 0, m, 0, 1, ..., m-1]` dedup descriptors for `m in 1..=8` so `DenseW::pipe_m`
     /// streams dense weights ONCE (`gy = 1`) across all `m` tokens instead of `m` separate times!
     i_dense_dedup: [usize; 9],
+    /// Exact verify (`QWEN4_EXACT_VERIFY=1`, read when the engine is built): batched kernels keep M=1's shape.
+    exact: bool,
 }
 
 fn misc_fmt(c: Canonical) -> Result<u32> {
@@ -362,7 +364,7 @@ impl DenseW {
             Canonical::Q8 => {
                 // For M >= 2 on Apple Silicon, `one_row = false` caches both K=8192 Hyper-Connection
                 // activation vectors in 18 KiB threadgroup SRAM across 8 rows/WG (8x less activation traffic!).
-                let one_row = if cfg!(target_os = "macos") && m >= 2 {
+                let one_row = if cfg!(target_os = "macos") && m >= 2 && !qctx.exact {
                     self.rows < 128 && self.k >= 2048
                 } else {
                     self.rows <= 512 && self.k >= 2048
@@ -399,7 +401,7 @@ impl DenseW {
                 // For M >= 4 on Apple Silicon, `one_row = false` on `rows >= 128` (`w_router` 256x2048,
                 // `output_hc_down` 256x8192, `indexer.k_proj` 128x2048) caches activations in 8 KiB `sh_x`
                 // across 8 rows/WG (8x less activation DRAM traffic and zero 256-thread barrier per row!).
-                let one_row = if cfg!(target_os = "macos") && m >= 4 {
+                let one_row = if cfg!(target_os = "macos") && m >= 4 && !qctx.exact {
                     self.rows < 128 && self.k >= 1024
                 } else {
                     self.rows <= 264 && self.k >= 1024
@@ -671,6 +673,12 @@ struct PrefixSlot {
     exact_logits: Option<Vec<f32>>,
 }
 
+/// `QWEN4_EXACT_VERIFY=1`: batched (M>1) kernels compute every row exactly as M=1 decode does, so MTP's verify
+/// gives plain greedy decoding's tokens bit for bit. Costs some batched speed.
+fn exact_verify() -> bool {
+    std::env::var("QWEN4_EXACT_VERIFY").as_deref() == Ok("1")
+}
+
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
 /// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
 fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
@@ -758,6 +766,8 @@ pub struct Qwen4Gpu {
     n_qsa_total: usize,
     // key buffer indices in `keep`
     i_res_hc: usize,
+    /// `QWEN4_DEBUG_LAYER_DUMP=1` only: the residual after every block, M=1 rows then M=2 rows.
+    dbg_layers: Option<usize>,
     i_ple_emb: usize,
     i_frame: usize,
     i_gdn_state: usize,
@@ -1043,7 +1053,7 @@ impl Qwen4Gpu {
             keep.push(b);
             i_dense_dedup[dm] = keep.len() - 1;
         }
-        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup };
+        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: exact_verify() };
 
         // ---- Upload weights ----
         let load_block = |bg: &Gguf, bsc: &Sidecar, is_recr: bool, il: usize, gdn_idx: &mut u32, qsa_idx: &mut u32, keep: &mut Vec<Buf>| -> Result<BlockW> {
@@ -1289,6 +1299,11 @@ impl Qwen4Gpu {
 
         let i_frame = alloc_f32(&mut keep, gpu, 8)?;
         let i_res_hc = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
+        let dbg_layers = if std::env::var("QWEN4_DEBUG_LAYER_DUMP").as_deref() == Ok("1") {
+            Some(alloc_f32(&mut keep, gpu, 3 * n_layer * hc_dim)?)
+        } else {
+            None
+        };
         let ple_dim = cfg.ple_emb_dim().max(32) as usize;
         let i_ple_emb = alloc_f32(&mut keep, gpu, m_cap * ple_dim)?;
         let i_ple_q8 = alloc_bytes(&mut keep, gpu, (m_cap * ple_dim) as u64)?;
@@ -1871,11 +1886,38 @@ impl Qwen4Gpu {
             gpu.record_items(&items)
         };
 
-        let cmd_m1 = record_steps(&steps_m1, &pipes)?;
-        let cmd_batch = if let Some(ref sb) = steps_batch { Some(record_steps(sb, &pipes)?) } else { None };
+        // Debug: the same trunk, with the residual copied out after every block (M=1 at 0, M=2 after it).
+        let record_dump = |m: u32, pipes: &mut Vec<Pipe>| -> Result<RecordedCmd> {
+            let i_dbg = dbg_layers.context("layer dump not allocated")?;
+            let row = (hc_dim * 4) as u64;
+            let base = if m == 1 { 0 } else { n_layer as u64 * row };
+            let mut steps = Vec::new();
+            let mut ends = Vec::new();
+            for (il, blk) in blocks.iter().enumerate() {
+                append_block(&mut steps, pipes, m, Some(il), blk, i_res_hc, i_frame, false, false, il > 0)?;
+                ends.push(steps.len());
+            }
+            steps.extend(build_out_head(m, true, pipes)?);
+            let mut items = Vec::with_capacity(steps.len() + ends.len());
+            let mut e = 0;
+            for (k, Q4Step(pi, push, gx, gy, bar)) in steps.iter().enumerate() {
+                items.push(Item::Dispatch2(&pipes[*pi], push, *gx, *gy, *bar));
+                if e < ends.len() && ends[e] == k + 1 {
+                    items.push(Item::Copy(&keep[i_res_hc], 0, &keep[i_dbg], base + e as u64 * m as u64 * row, m as u64 * row));
+                    e += 1;
+                }
+            }
+            gpu.record_items(&items)
+        };
+        let dump = dbg_layers.is_some();
+        let cmd_m1 = if dump { record_dump(1, &mut pipes)? } else { record_steps(&steps_m1, &pipes)? };
+        let cmd_batch = if let Some(ref sb) = steps_batch {
+            Some(if dump && m_cap == 2 { record_dump(2, &mut pipes)? } else { record_steps(sb, &pipes)? })
+        } else {
+            None
+        };
         let cmd_m2 = if m_cap > 2 {
-            let s2 = build_trunk(2, &mut pipes)?;
-            Some(record_steps(&s2, &pipes)?)
+            Some(if dump { record_dump(2, &mut pipes)? } else { record_steps(&build_trunk(2, &mut pipes)?, &pipes)? })
         } else {
             None
         };
@@ -2304,6 +2346,7 @@ impl Qwen4Gpu {
             live_slot: 0,
             n_qsa_total,
             i_res_hc,
+            dbg_layers,
             i_ple_emb,
             i_frame,
             i_gdn_state,
@@ -3133,6 +3176,17 @@ impl Qwen4Gpu {
         Ok((out_tok[0], secs))
     }
 
+    /// Debug (`QWEN4_DEBUG_LAYER_DUMP=1`): the residual after each block from the last M=1 step and the last M=2
+    /// verify, as `(m1[layer][hc_dim], m2[layer][2][hc_dim])`, for finding where the two paths' numerics part.
+    pub fn debug_layer_dump(&self, gpu: &Gpu) -> Result<(Vec<f32>, Vec<f32>)> {
+        let i = self.dbg_layers.context("set QWEN4_DEBUG_LAYER_DUMP=1 before loading")?;
+        let n = self.cfg.n_layer() as usize * self.cfg.hc_dim() as usize;
+        let mut all = vec![0.0f32; 3 * n];
+        gpu.read_buf(&self.keep[i], bytemuck::cast_slice_mut(&mut all))?;
+        let m2 = all.split_off(n);
+        Ok((all, m2))
+    }
+
     fn read_full_logits(&self, gpu: &Gpu, dst: &mut [f32]) -> Result<()> {
         if let Some(ref cmd) = self.cmd_lm_full_m1 {
             let _ = gpu.submit_recorded(cmd)?;
@@ -3919,8 +3973,22 @@ impl Qwen4Gpu {
 
                 let acc = preds[0] == d0;
                 let n_acc = usize::from(acc);
-                let n_kept = n_acc + 1;
                 stats.accepted += n_acc;
+                // Stream d0 BEFORE committing: plain decoding never steps the token a turn ends on (sink stop or the
+                // `max_new`-th token), so d0 is committed only if the turn goes on past it.
+                let mut end = false;
+                let mut keep_d0 = false;
+                if acc {
+                    if emitted >= max_new || !sink(d0) {
+                        stopped = true;
+                        end = true;
+                    } else {
+                        emitted += 1;
+                        keep_d0 = emitted < max_new;
+                        end = !keep_d0;
+                    }
+                }
+                let n_kept = usize::from(keep_d0) + 1;
 
                 self.commit_state(gpu, n_kept)?;
                 for j in 0..n_kept {
@@ -3934,14 +4002,10 @@ impl Qwen4Gpu {
                 let prev_pos = pos;
                 pos += n_kept as u32;
                 self.mtp_kv_len = pos;
-                pending_sync = Some((acc, d0, prev_pos));
+                pending_sync = Some((keep_d0, d0, prev_pos));
 
-                if acc {
-                    if emitted >= max_new || !sink(d0) {
-                        stopped = true;
-                        break;
-                    }
-                    emitted += 1;
+                if end {
+                    break;
                 }
                 if emitted >= max_new {
                     break;
@@ -4036,13 +4100,27 @@ impl Qwen4Gpu {
                 stats.verify_secs += vsecs;
                 stats.rounds += 1;
 
-                // 3. Exact greedy match
+                // 3. Exact greedy match — stream accepted drafts BEFORE committing so a turn that ends on one
+                //    (sink stop or `max_new`-th token) commits only what plain decoding steps!
                 let mut n_acc = 0usize;
                 while n_acc < k_draft && preds[n_acc] == drafts[n_acc] {
                     n_acc += 1;
                 }
                 stats.accepted += n_acc;
-                let n_kept = n_acc + 1;
+                let mut n_emitted_drafts = 0usize;
+                for &dt in &drafts[..n_acc] {
+                    if emitted >= max_new || !sink(dt) {
+                        stopped = true;
+                        break;
+                    }
+                    emitted += 1;
+                    if emitted >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                    n_emitted_drafts += 1;
+                }
+                let n_kept = 1 + n_emitted_drafts;
 
                 // 4. Zero-copy circular commit of target GDN/conv/PLE state
                 self.commit_state(gpu, n_kept)?;
@@ -4056,7 +4134,7 @@ impl Qwen4Gpu {
                     self.tok_hist[p] = batch_toks[j];
                 }
 
-                // Refresh MTP KV for accepted draft positions pos+1 .. pos+n_acc using GPU-side target h copies!
+                // Refresh MTP KV for accepted draft positions pos+1 .. pos+n_emitted_drafts using GPU-side target h copies!
                 for j in 1..n_kept {
                     stats.inject_secs += gpu.submit_recorded(&self.cmd_copy_res_to_mtp[j - 1])?;
                     stats.inject_secs += self.mtp_catchup_staged(gpu, batch_toks[j], pos + j as u32)?;
@@ -4067,14 +4145,7 @@ impl Qwen4Gpu {
                 pos += n_kept as u32;
                 self.mtp_kv_len = pos;
 
-                // 5. Emit accepted draft tokens + bonus target token
-                for j in 0..n_acc {
-                    if emitted >= max_new || !sink(drafts[j]) {
-                        stopped = true;
-                        break;
-                    }
-                    emitted += 1;
-                }
+                // 5. Emit bonus target token (accepted drafts went out before the commit)
                 if stopped || emitted >= max_new {
                     break;
                 }
@@ -4292,7 +4363,7 @@ impl Qwen4Gpu {
             }
         } else {
             let raw_pred: u32;
-            let chosen = if self.prefill.is_some() && prompt.len() >= 8 {
+            let chosen = if self.prefill.is_some() && prompt.len() >= 16 {
                 let (pred, _) = self.prefill_fast(gpu, prompt, use_mtp)?;
                 raw_pred = pred;
                 if greedy {
@@ -4648,7 +4719,20 @@ impl Qwen4Gpu {
             }
 
             stats.accepted += n_acc;
-            let n_kept = 1 + n_acc; // `verify_in[0..n_kept]` are now permanently committed at `cur_pos..cur_pos+n_kept`!
+            // Stream accepted drafts BEFORE committing: a turn that ends on one of them (sink stop or the
+            // `max_new`-th token) commits only what plain decoding would have stepped, i.e. every emitted token but
+            // the last. Otherwise the turn anchor lands past plain's and the next request prefills from elsewhere.
+            let mut stop = false;
+            let mut n_emitted_drafts = 0usize;
+            for &dt in &drafts[..n_acc] {
+                gen_tokens += 1;
+                if !sink(dt) || gen_tokens >= max_new {
+                    stop = true;
+                    break;
+                }
+                n_emitted_drafts += 1;
+            }
+            let n_kept = 1 + n_emitted_drafts; // `verify_in[0..n_kept]` are now permanently committed at `cur_pos..cur_pos+n_kept`!
             stats.verify_secs += self.commit_state(gpu, n_kept)?;
             if let Some(ref df2) = self.dflash2 {
                 stats.inject_secs += df2.commit_staged_taps(gpu, n_kept, cur_pos)?;
@@ -4677,18 +4761,12 @@ impl Qwen4Gpu {
 
             if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                 df2.observe_tokens(gpu, sc, &verify_in[1..n_kept])?;
-                df2.observe_tokens(gpu, sc, &[bonus_tok])?;
-            }
-
-            // Stream out accepted draft tokens `drafts[0..n_acc]` + `bonus_tok` BEFORE post-verify MTP sync!
-            let mut stop = false;
-            for &dt in &drafts[..n_acc] {
-                gen_tokens += 1;
-                if !sink(dt) || gen_tokens >= max_new {
-                    stop = true;
-                    break;
+                if !stop && gen_tokens < max_new {
+                    df2.observe_tokens(gpu, sc, &[bonus_tok])?;
                 }
             }
+
+            // Stream out `bonus_tok` (accepted drafts went out before the commit) BEFORE post-verify MTP sync!
             if !stop && gen_tokens < max_new {
                 gen_tokens += 1;
                 if !sink(bonus_tok) {

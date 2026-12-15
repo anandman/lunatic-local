@@ -3386,6 +3386,231 @@ fn qwen4_issue27_ud_q6k_xl_gt80_gt512_prefill_and_q8_hc_mtp_parity() -> Result<(
     })?;
     assert_eq!(mtp_b2_out, no_draft_out, "Issue #27 UD-Q6_K_XL MTP (batch_m=2) diverged from --no-draft");
 
+    // Exact verify on the Q8 hyper-connection fixture: the toy model's HC down is BF16, so only this
+    // fixture (Q8 output_hc_down 8192x256, like the real model's 260x8192 HC down) guards the Q8 shape switch.
+    // EXACT_VERIFY_TEST_MODE: "" (both switches: must be exact), "shape_off" (safe math only), "fast" (shape only).
+    // The two partial modes are for red checks in separate processes; they are expected to fail.
+    {
+        let mode = std::env::var("EXACT_VERIFY_TEST_MODE").unwrap_or_default();
+        let _env = EnvRestore::set(&[
+            ("QWEN4_EXACT_VERIFY", if mode == "shape_off" { None } else { Some("1") }),
+            ("LUNATIC_MTL_MATH", if mode == "fast" { None } else { Some("safe") }),
+            ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
+        ]);
+        let mut ex = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 2, None, true)?;
+        drop(_env);
+        let hcd = cfg.hc_dim() as usize;
+        let prompt: Vec<u32> = (0..24u32).map(|i| (i * 29 + 5) % 200).collect();
+        let (logits, _) = ex.eval_logits(&gpu, &prompt)?;
+        let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let mut pos = prompt.len() as u32;
+        for step in 0..4 {
+            let (v, _) = ex.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+            let (_, m2) = ex.debug_layer_dump(&gpu)?;
+            let (a, _) = ex.step(&gpu, tok, pos)?;
+            let (m1, _) = ex.debug_layer_dump(&gpu)?;
+            for il in 0..cfg.n_layer() as usize {
+                let x = &m1[il * hcd..(il + 1) * hcd];
+                let y = &m2[il * 2 * hcd..il * 2 * hcd + hcd];
+                let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                assert_eq!(differ, 0, "exact verify ({mode:?}) step {step}: block {il} residual differs in {differ}/{hcd}");
+            }
+            assert_eq!(a, v[0], "exact verify step {step}: next token differs");
+            tok = a;
+            pos += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+struct EnvRestore {
+    prev: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestore {
+    fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+        let mut prev = Vec::with_capacity(pairs.len());
+        for &(k, v) in pairs {
+            prev.push((k, std::env::var(k).ok()));
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self { prev }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in self.prev.drain(..) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+/// A toy single-file Qwen4 Q4_K_M model and its sidecar in a fresh temp dir, or None without a 32-wide GPU.
+fn toy_branch_engine(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, Gguf)>> {
+    let gpu = match Gpu::new() {
+        Ok(g) if g.subgroup.2 >= 32 => g,
+        _ => return Ok(None),
+    };
+    let tmp = std::env::temp_dir().join(format!("{tmp_name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    sidecar::build(&g, &tmp.join("toy.qsc"), 16384)?;
+    Ok(Some((gpu, tmp, g)))
+}
+
+/// Exact verify: row 0 of an M=2 verify batch must leave every block's residual bit-identical to M=1 decode of the
+/// same token from the same state, so MTP under greedy emits plain decoding's tokens exactly. With QWEN4_EXACT_VERIFY
+/// and LUNATIC_MTL_MATH=safe unset, the batched kernels change reduction order and this fails.
+#[test]
+fn qwen4_exact_verify_rows_match_m1_bit_for_bit() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let off = std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1"); // red check
+    let _env = EnvRestore::set(&[
+        ("QWEN4_EXACT_VERIFY", if off { None } else { Some("1") }),
+        ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
+        ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
+    ]);
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_exact_verify")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 2, None, true)?;
+    drop(_env);
+    let hc = cfg.hc_dim() as usize;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 7 + 3) % 200).collect();
+    let (logits, _) = eng.eval_logits(&gpu, &prompt)?;
+    let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    let mut pos = prompt.len() as u32;
+    for step in 0..6 {
+        let (v, _) = eng.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+        let (_, m2) = eng.debug_layer_dump(&gpu)?;
+        let (a, _) = eng.step(&gpu, tok, pos)?;
+        let (m1, _) = eng.debug_layer_dump(&gpu)?;
+        for il in 0..cfg.n_layer() as usize {
+            let x = &m1[il * hc..(il + 1) * hc];
+            let y = &m2[il * 2 * hc..il * 2 * hc + hc];
+            let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            assert_eq!(differ, 0, "step {step}: block {il} residual differs in {differ}/{hc} floats (M=1 vs M=2 row 0)");
+        }
+        assert_eq!(a, v[0], "step {step}: next token differs");
+        tok = a;
+        pos += 1;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// One prefill policy for every greedy route: plain `generate_stream`, dedicated
+/// `generate_stream_mtp` and `generate_stream_spec` must leave the same state after a prompt of any length, so the next
+/// M=1 logits match bit for bit, with exact verify on. EXACT_VERIFY_TEST_OFF=1 (its own process) is the red check.
+#[test]
+fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let off = std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1");
+    let _env = EnvRestore::set(&[
+        ("QWEN4_EXACT_VERIFY", if off { None } else { Some("1") }),
+        ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
+    ]);
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_route_prefill")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 1)?;
+    drop(_env);
+    let shadow_dummy = [vec![1u32, 2, 3]];
+    for len in 7usize..=17 {
+        let prompt: Vec<u32> = (0..len as u32).map(|i| (i * 11 + 2) % 150).collect();
+        let after = |eng: &mut Qwen4Gpu, route: &str| -> Result<(u32, Vec<f32>)> {
+            eng.reset_state(&gpu)?;
+            let mut first = None;
+            let mut sink = |t: u32| {
+                first.get_or_insert(t);
+                false
+            };
+            match route {
+                "plain" => drop(eng.generate_stream(&gpu, &prompt, 1, None, &mut sink)?),
+                "mtp" => drop(eng.generate_stream_mtp(&gpu, &prompt, 1, 1, &mut sink)?),
+                "spec_shadow" => drop(eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 1, 1, None, None, &shadow_dummy, &mut sink)?),
+                _ => drop(eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 1, 1, None, None, &[], &mut sink)?),
+            }
+            let t = first.expect("a first token");
+            let (_, logits, _) = eng.step_logits(&gpu, t, len as u32)?;
+            Ok((t, logits))
+        };
+        let (t0, l0) = after(&mut plain, "plain")?;
+        for route in ["mtp", "spec", "spec_shadow"] {
+            let (t, l) = after(&mut spec, route)?;
+            assert_eq!(t, t0, "len {len}: {route} first token differs from plain");
+            let differ = l.iter().zip(&l0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "len {len}: {route} next logits differ from plain in {differ}/{} entries", l.len());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// A speculative turn must end with the state plain decoding has: every emitted token stepped except the last one.
+/// The spec loop committed accepted drafts before streaming them, so a stop inside an accepted burst left the stop
+/// token (and drafts after it) in the state; the turn anchor, and the next request's restore point, landed later
+/// than plain's (8x6, 14 Dec: 33,020 vs 33,018), and the next prefill split differently. Predictions taken from the
+/// plain output force accepted bursts.
+#[test]
+fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_turn_anchor")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 2)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 2)?;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 13 + 1) % 140).collect();
+    let mut full = Vec::new();
+    plain.reset_state(&gpu)?;
+    plain.generate_stream(&gpu, &prompt, 24, None, &mut |t| {
+        full.push(t);
+        true
+    })?;
+    let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
+    let mut accepted = 0;
+    for max_new in 1..=12usize {
+        let mut out_p = Vec::new();
+        plain.reset_state(&gpu)?;
+        plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
+            out_p.push(t);
+            true
+        })?;
+        let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
+        let mut out_s = Vec::new();
+        spec.reset_state(&gpu)?;
+        let st = spec.generate_stream_spec(&gpu, Some(&sc), &prompt, max_new, 1, None, Some(&full), &[], &mut |t| {
+            out_s.push(t);
+            true
+        })?;
+        accepted += st.accepted;
+        let hit_s = spec.restore_prefix_or_reset(&gpu, &query, false)?;
+        assert_eq!(out_s, out_p, "max_new {max_new}: outputs differ");
+        assert_eq!(hit_s, hit_p, "max_new {max_new}: spec turn anchor at {hit_s}, plain at {hit_p}");
+
+        // Also check dedicated `generate_stream_mtp` (`fused_k1` at n_draft=1 AND `!fused_k1` at n_draft=2)!
+        for nd in [1usize, 2] {
+            let mut out_m = Vec::new();
+            spec.reset_state(&gpu)?;
+            spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
+                out_m.push(t);
+                true
+            })?;
+            let hit_m = spec.restore_prefix_or_reset(&gpu, &query, false)?;
+            assert_eq!(out_m, out_p, "max_new {max_new} mtp(nd={nd}): outputs differ");
+            assert_eq!(hit_m, hit_p, "max_new {max_new} mtp(nd={nd}): turn anchor at {hit_m}, plain at {hit_p}");
+        }
+    }
+    assert!(accepted > 0, "no draft was accepted: the test never exercised a stop inside an accepted burst");
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
