@@ -865,7 +865,7 @@ pub fn prepare_prompt(
         .as_deref()
         .or(anth_budget_eff)
         .or(default_effort);
-    if is_qwen4 && images.is_empty() {
+    if is_qwen4 {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
             .and_then(|b| b.as_bool())
@@ -874,6 +874,13 @@ pub fn prepare_prompt(
                 Some("enabled") => Some(true),
                 _ => None,
             });
+        let preserve_thinking = raw_body
+            .and_then(|v| {
+                v.get("preserve_thinking")
+                    .or_else(|| v.get("chat_template_kwargs")?.get("preserve_thinking"))
+            })
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
         let rich = if let Some(v) = raw_body {
             crate::qwen4_chat::parse_rich_messages(req.system.as_deref(), &v["messages"])
         } else {
@@ -886,30 +893,68 @@ pub fn prepare_prompt(
                 });
             }
             for (role, content) in &req.messages {
+                let mut parts = Vec::new();
+                if content.contains(crate::IMAGE_SENTINEL) {
+                    for (idx, chunk) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+                        if idx > 0 {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Image);
+                        }
+                        if !chunk.is_empty() {
+                            parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(chunk.to_string()));
+                        }
+                    }
+                } else if !content.is_empty() {
+                    parts.push(crate::qwen4_chat::Qwen4ContentPart::Text(content.clone()));
+                }
                 r.push(crate::qwen4_chat::Qwen4Message {
                     role: role.clone(),
-                    content: vec![crate::qwen4_chat::Qwen4ContentPart::Text(content.clone())],
+                    content: parts,
                     ..Default::default()
                 });
             }
             r
         };
         let tools = raw_body.and_then(|v| v.get("tools"));
-        let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens(
-            tok,
-            &rich,
-            tools,
-            enable_thinking,
-            eff,
-        )
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+        let (ids, mm, norm_eff) = if images.is_empty() {
+            let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens_with_preserve(
+                tok,
+                &rich,
+                tools,
+                enable_thinking,
+                eff,
+                preserve_thinking,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+            (ids, None, norm_eff)
+        } else {
+            let (prompt, norm_eff) = crate::qwen4_chat::render_qwen4_string_with_images(
+                &rich,
+                tools,
+                enable_thinking,
+                eff,
+                preserve_thinking,
+            );
+            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
+            if n_sentinels != images.len() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                ));
+            }
+            let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
+            (est_ids, Some((prompt, images)), norm_eff)
+        };
         let pred_text = parse_prediction_text(raw_body);
-        let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
+        let (prediction_tokens, shadow_views) = if mm.is_none() {
+            build_shadow_views(tok, &req.messages, pred_text.as_deref())
+        } else {
+            (None, Vec::new())
+        };
         let mut stops = vec![tok.eos()];
         stops.extend_from_slice(extra_stops);
         return Ok(PreparedPrompt {
             ids,
-            mm: None,
+            mm,
             stops,
             qwen4_thinking_open: norm_eff != "off",
             prediction_tokens,

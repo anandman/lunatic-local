@@ -1095,3 +1095,123 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
     })?;
     Ok(())
 }
+
+#[test]
+fn qwen4_unclosed_self_opened_think_is_reasoning_only() {
+    use serve::qwen4_chat::parse_qwen4_generated_ids;
+
+    let tok = make_test_tokenizer(true);
+    let id_think_o = tok.special_id("<think>").unwrap();
+    let mut ids = vec![id_think_o];
+    ids.extend(tok.encode_ordinary("thinking...").unwrap());
+    let parsed = parse_qwen4_generated_ids(&tok, &ids, false);
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("thinking..."));
+    assert!(parsed.content.is_none());
+    assert!(parsed.tool_calls.is_empty());
+}
+
+#[test]
+fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(true);
+    let req = GenReq {
+        messages: vec![("user".into(), "look".into())],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: Some("high".into()),
+    };
+    let raw = serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look "},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ]
+        }],
+        "tools": [{"type": "function", "function": {
+            "name": "read",
+            "description": "Read",
+            "parameters": {"type": "object"}
+        }}]
+    });
+    let p = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        vec![vec![1u8, 2, 3]],
+        Some(&raw),
+    )
+    .unwrap();
+    assert!(p.qwen4_thinking_open);
+    let (prompt, imgs) = p.mm.expect("vision request must carry multimodal chunks");
+    assert_eq!(imgs.len(), 1);
+    assert!(prompt.contains("Reasoning effort is set to high."));
+    assert!(prompt.contains("# Tools"));
+    assert!(prompt.contains(serve::IMAGE_SENTINEL));
+    assert!(!prompt.contains("<|vision_start|>"));
+    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+    // Also verify `/v1/responses` `input_text` + `input_image` blocks and `raw_body: None` IMAGE_SENTINEL fallback.
+    let raw_resp = serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "describe "},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        }]
+    });
+    let p_resp = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req, vec![vec![1u8]], Some(&raw_resp)).unwrap();
+    assert_eq!(p_resp.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+
+    let req_no_raw = GenReq {
+        messages: vec![("user".into(), format!("look {}", serve::IMAGE_SENTINEL))],
+        ..req
+    };
+    let p_no_raw = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req_no_raw, vec![vec![1u8]], None).unwrap();
+    assert_eq!(p_no_raw.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+}
+
+#[test]
+fn qwen4_prepare_prompt_honors_preserve_thinking_false() {
+    use serve::http::prepare_prompt;
+    use serve::{GenReq, ModelDialect};
+
+    let tok = make_test_tokenizer(true);
+    let req = GenReq {
+        messages: vec![("user".into(), "next".into())],
+        system: None,
+        max_new: 16,
+        sample: None,
+        stream: false,
+        reasoning_effort: Some("high".into()),
+    };
+    let raw = serde_json::json!({
+        "messages": [
+            {"role": "assistant", "content": "old-answer", "reasoning_content": "old-thought"},
+            {"role": "user", "content": "next"}
+        ],
+        "chat_template_kwargs": {"preserve_thinking": false}
+    });
+    let p = prepare_prompt(
+        &tok,
+        ModelDialect::Qwen,
+        true,
+        &[],
+        None,
+        &req,
+        Vec::new(),
+        Some(&raw),
+    )
+    .unwrap();
+    let prompt = tok.decode(&p.ids).unwrap();
+    assert!(!prompt.contains("old-thought"));
+    assert!(prompt.contains("old-answer"));
+}
