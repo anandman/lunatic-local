@@ -82,6 +82,7 @@ extern "C" {
     fn lmtl_buf_destroy(dev: *mut LmtlDevice, buf: *mut LmtlBuf);
     fn lmtl_buf_host_ptr(buf: *mut LmtlBuf) -> *mut u8;
     fn lmtl_buf_gpu_addr(buf: *mut LmtlBuf) -> u64;
+    fn lmtl_nonresident_import_bytes(dev: *mut LmtlDevice) -> u64;
     fn lmtl_buf_note_hotness(
         dev: *mut LmtlDevice,
         bufs: *const *mut LmtlBuf,
@@ -553,9 +554,9 @@ impl Gpu {
             bail!("mmap base is not page-aligned");
         }
         // POSIX mmap maps whole hardware pages through the end of the file's final page.
-        // When the sidecar exceeds 75% of `recommendedMaxWorkingSetSize` (e.g. 22 GB MoE on 24–32 GB Macs),
-        // slice into 256 MiB page-aligned windows so `ds4`-style decayed-hotness residency pinning keeps
-        // 99% of `recommendedMaxWorkingSetSize` wired instead of dropping the whole set!
+        // Near the working-set limit use exact page spans. A tensor crossing a fixed
+        // window otherwise gets counted twice (its own span plus adjacent windows),
+        // which can push an otherwise fitting MoE model out of Metal residency.
         let total_aligned_len = (mmap_bytes.len() as u64).next_multiple_of(ps);
         if total_aligned_len < (4u64 << 20)
             && std::env::var("LUNATIC_FORCE_NOCOPY").ok().as_deref() != Some("1")
@@ -570,8 +571,11 @@ impl Gpu {
         }
         let max_buf_aligned = (self.info.max_buf_len.max(ps)) & !(ps - 1);
         let ws_thresh = (self.info.recommended_ws / 4).saturating_mul(3);
-        let win_target = if ws_thresh > 0 && total_aligned_len > ws_thresh {
+        let win_target = if total_aligned_len > self.info.recommended_ws {
+            // Preserve hotness-based windowing for oversubscribed models.
             256u64 << 20
+        } else if ws_thresh > 0 && total_aligned_len > ws_thresh {
+            ps
         } else {
             4u64 << 30
         };
@@ -588,7 +592,7 @@ impl Gpu {
                 let wl = grid_win.min(total_aligned_len - wo);
                 (wo, wl)
             } else {
-                // Tensor straddles a 4 GiB window boundary: map its exact page-aligned span!
+                // Tensor straddles a window boundary: map its exact page-aligned span.
                 let wo = sub_off & !(ps - 1);
                 let we = sub_end.next_multiple_of(ps).min(total_aligned_len);
                 if we - wo > max_buf_aligned {
@@ -651,6 +655,11 @@ impl Gpu {
             dev: Arc::clone(&self.dev),
             _parent_region: Some(region),
         })
+    }
+
+    /// Check after allocating scratch: pinned allocations reduce the import budget.
+    pub fn nonresident_import_bytes(&self) -> u64 {
+        unsafe { lmtl_nonresident_import_bytes(self.dev.raw) }
     }
 
     /// Feed `ds4`-style decayed routing/miss hotness updates to `MTLResidencySet` window pinning.

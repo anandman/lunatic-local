@@ -453,10 +453,54 @@ pub struct FlintGpu {
     next_prefix_evict: usize,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
+    // Must drop after every buffer importing the overlay's mapped weights.
+    _dense_sc: Option<Sidecar>,
 }
 
 impl FlintGpu {
     pub fn new(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::new_with_dense(g, cfg, sc, gpu, ctx, None)
+    }
+
+    /// Mix dense weights from a second quant of the same Flint checkpoint.
+    /// Norms, routers and routed experts always come from the base model.
+    pub fn new_with_dense(
+        g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        dense_path: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let env_path = std::env::var_os("FLINT_DENSE_OVERRIDE").map(std::path::PathBuf::from);
+        let overlay = if let Some(path) = dense_path.or(env_path.as_deref()) {
+            let alt = Gguf::open(path).context("opening Flint dense override")?;
+            let alt_cfg = FlintConfig::from_gguf(&alt)?;
+            if alt_cfg.n_layer != cfg.n_layer || alt.vocab.tokens != g.vocab.tokens {
+                bail!("Flint dense override must match the base layer count and vocabulary");
+            }
+            // Validate before building a potentially large cache. Missing dense
+            // tensors are rejected by upload_fl_dense, never silently substituted.
+            for t in &alt.tensors {
+                if let Some(base) = g.tensors.iter().find(|x| x.name == t.name) {
+                    if base.dims != t.dims {
+                        bail!("Flint dense override: shape mismatch for {}", t.name);
+                    }
+                }
+            }
+            let cache = path.with_extension("qsc");
+            if cache == g.path.with_extension("qsc") || cache == path {
+                bail!("Flint dense override needs its own GGUF and sidecar path");
+            }
+            let align = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+            let alt_sc = match Sidecar::open(&cache) {
+                Ok(s) if !s.needs_rebuild(&alt) && s.header().align >= align => s,
+                _ => {
+                    sidecar::build(&alt, &cache, align)?;
+                    Sidecar::open(&cache)?
+                }
+            };
+            Some((alt, alt_sc))
+        } else {
+            None
+        };
+        let (dense_g, dense_sc) = overlay.as_ref().map(|(g, sc)| (g, sc)).unwrap_or((g, sc));
         let e = cfg.n_embd as usize;
         let nh = cfg.n_head as usize;
         let nkv = cfg.n_kv as usize;
@@ -488,6 +532,7 @@ impl FlintGpu {
         let i_one_f32 = upload_f32(&mut keep, gpu, &[1.0f32; 8])?;
         let i_tab = upload_u32(&mut keep, gpu, &kernels::tables_u32())?;
         let upload_fl_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<FlDenseW> {
+            let (g, sc) = (dense_g, dense_sc);
             let w = FlDenseW::upload(gpu, g, sc, keep, i_dummy, name)?;
             if w.canon == Canonical::F32 {
                 // Convert rare F32 dense projections to F16 so q8-only decode slots (`w_o`, `w_down`, post-MoE layers) work natively.
@@ -541,10 +586,14 @@ impl FlintGpu {
         let w_output = upload_fl_dense(&mut keep, "output.weight")?;
 
         // Pin token_embd on host RAM (~327 MB) and immediately release GGUF/sidecar page cache!
-        let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
+        let te = dense_g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
         let emb_canon = Canonical::from_ggml(te.ty.context("unknown emb type")?).context("unmapped emb type")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = dense_g.tensor_bytes("token_embd.weight")?.to_vec();
+        if overlay.is_some() {
+            dense_g.advise_dontneed();
+            dense_sc.advise_dontneed_all();
+        }
         g.advise_dontneed();
         sc.advise_dontneed_all();
 
@@ -756,6 +805,16 @@ impl FlintGpu {
             None
         };
 
+        // Flint dispatches all layers in one submission. Metal GPU addresses
+        // outside the residency set can silently read as zeros, including the head.
+        #[cfg(target_os = "macos")]
+        {
+            let missing = gpu.nonresident_import_bytes();
+            if missing != 0 {
+                bail!("Flint: {} MiB of imports outside Metal residency; reduce --ctx or slots, remove LUNATIC_GPU_WS_MB, or use a smaller quant", missing.div_ceil(1 << 20));
+            }
+        }
+
         Ok(Self {
             cfg: cfg.clone(),
             ctx: ctx_aligned,
@@ -782,6 +841,7 @@ impl FlintGpu {
             next_prefix_evict: 0,
             prediction_tokens: None,
             shadow_views: Vec::new(),
+            _dense_sc: overlay.map(|(_, sc)| sc),
         })
     }
 
@@ -1111,6 +1171,14 @@ impl FlintGpu {
         Ok((out_tok[0], secs))
     }
 
+    /// `M = 1` step returning `(predicted_next_token, logits[..vocab_size], gpu_secs)` for PPL/NLL.
+    pub fn step_logits(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>, f64)> {
+        let (pred, secs) = self.step(gpu, tok, pos)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((pred, logits, secs))
+    }
+
     /// Batched XMX Cooperative Matrix prefill returning `(predicted_next_token, gpu_secs)`.
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<(u32, f64)> {
         if prompt.is_empty() {
@@ -1124,6 +1192,11 @@ impl FlintGpu {
         let chunk_cap = self.prefill.as_ref().map(|p| p.n_cap).unwrap_or(1024);
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
+        // Reuse expert weights across the full allocated tile on Metal. Keep
+        // Vulkan submissions short for Linux DRM watchdogs. Zero cannot advance.
+        let default_cap = if cfg!(target_os = "macos") { chunk_cap } else { 512 };
+        let env_cap = std::env::var("FLINT_PF_CHUNK").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default_cap);
 
         while off < prompt.len() {
             let rem = prompt.len() - off;
@@ -1137,9 +1210,7 @@ impl FlintGpu {
                 }
                 continue;
             }
-            // Keep every single Vulkan submit well below the Linux DRM/AMDGPU job timeout (~2s)!
-            let env_cap: usize = std::env::var("FLINT_PF_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
-            let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { env_cap.min(1024) } else { env_cap.min(chunk_cap) };
+            let safe_cap = if pos >= 49152 { env_cap.min(512) } else if pos >= 16384 { env_cap.min(1024) } else { env_cap };
             let chunk_n = rem.min(chunk_cap).min(safe_cap);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
@@ -1403,15 +1474,17 @@ impl FlintGpu {
                     let nr = u32::from_le_bytes(push[0..4].try_into().unwrap());
                     let arw = u32::from_le_bytes(push[16..20].try_into().unwrap());
                     if *gy > 1 {
-                        if arw != 0 { "nvfp4_exps_down" } else { "nvfp4_exps_gu" }
+                        if arw != 0 { "exps_down" } else { "exps_gu" }
                     } else if nr > 100_000 {
-                        "nvfp4_lm_head"
+                        "lm_head"
                     } else if nr == 2048 {
-                        "nvfp4_dense_down_wo"
+                        "dense_down_wo"
                     } else {
-                        "nvfp4_dense_qkv_gu"
+                        "dense_qkv_gu"
                     }
                 }
+                8 | 12 if *gx > 12_500 => "lm_head",
+                8 | 12 => "dense_kq_q8",
                 28 => "flint_attn_xmx",
                 32 => {
                     let op = u32::from_le_bytes(push[0..4].try_into().unwrap());

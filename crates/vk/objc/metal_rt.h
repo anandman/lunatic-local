@@ -65,6 +65,7 @@ void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf);
 void* lmtl_buf_host_ptr(LmtlBuf* buf);
 uint64_t lmtl_buf_gpu_addr(LmtlBuf* buf);
 uint64_t lmtl_buf_size(LmtlBuf* buf);
+uint64_t lmtl_nonresident_import_bytes(LmtlDevice* dev);
 void lmtl_buf_note_hotness(
     LmtlDevice* dev,
     LmtlBuf* const* bufs,

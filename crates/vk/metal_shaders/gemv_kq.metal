@@ -160,23 +160,19 @@ kernel void main0(
                 uint tb = lb_off + lb2;
                 if (tb < tile_blks) {
                     uint b = k_tile + tb;
-                    #if SPEC_0 == 5u
+                    #if SPEC_0 == 5u || SPEC_0 == 6u
                     uint4 pv = *reinterpret_cast<device const uint4*>(params + pbase_u32 + b * 4u);
                     half2 d_dm = as_type<half2>(pv.x);
                     float d = float(d_dm.x), dmin = float(d_dm.y);
-                    uint sc_lo, mn_lo, sc_hi, mn_hi;
-                    if (pair < 2u) {
-                        uint sh16 = pair * 16u;
-                        sc_lo = (pv.y >> sh16) & 63u;        sc_hi = (pv.y >> (sh16 + 8u)) & 63u;
-                        mn_lo = (pv.z >> sh16) & 63u;        mn_hi = (pv.z >> (sh16 + 8u)) & 63u;
-                    } else {
-                        uint sh16 = (pair - 2u) * 16u;
-                        uint pw = pv.w >> sh16, py = pv.y >> sh16, pz = pv.z >> sh16;
-                        sc_lo = (pw & 0xFu)         | (((py >> 6u)  & 3u) << 4u);
-                        sc_hi = ((pw >> 8u) & 0xFu) | (((py >> 14u) & 3u) << 4u);
-                        mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
-                        mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
-                    }
+                    // Unpack the high four 6-bit scales/mins in parallel, then
+                    // select the pair without divergent control flow.
+                    uint scales = pair < 2u ? pv.y : (pv.w & 0x0f0f0f0fu) | ((pv.y >> 2u) & 0x30303030u);
+                    uint mins = pair < 2u ? pv.z : ((pv.w >> 4u) & 0x0f0f0f0fu) | ((pv.z >> 2u) & 0x30303030u);
+                    uint shift = (pair & 1u) * 16u;
+                    uint sc_lo = (scales >> shift) & 63u, sc_hi = (scales >> (shift + 8u)) & 63u;
+                    uint mn_lo = (mins >> shift) & 63u, mn_hi = (mins >> (shift + 8u)) & 63u;
+                    #endif
+                    #if SPEC_0 == 5u
                     float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
                     float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint2 qw  = *reinterpret_cast<device const uint2*>(codes + cbase_u32 + b * 32u + sub16 * 2u);
@@ -200,22 +196,6 @@ kernel void main0(
                         acc[m2] = fma(sh_sa[sb_t + sb_hi], fma(dl_hi, (ph.x + ph.y) + (ph.z + ph.w), -ml_hi * sh_sum[sb_t + sb_hi]), acc[m2]);
                     }
                     #elif SPEC_0 == 6u
-                    uint4 pv = *reinterpret_cast<device const uint4*>(params + pbase_u32 + b * 4u);
-                    half2 d_dm = as_type<half2>(pv.x);
-                    float d = float(d_dm.x), dmin = float(d_dm.y);
-                    uint sc_lo, mn_lo, sc_hi, mn_hi;
-                    if (pair < 2u) {
-                        uint sh16 = pair * 16u;
-                        sc_lo = (pv.y >> sh16) & 63u;        sc_hi = (pv.y >> (sh16 + 8u)) & 63u;
-                        mn_lo = (pv.z >> sh16) & 63u;        mn_hi = (pv.z >> (sh16 + 8u)) & 63u;
-                    } else {
-                        uint sh16 = (pair - 2u) * 16u;
-                        uint pw = pv.w >> sh16, py = pv.y >> sh16, pz = pv.z >> sh16;
-                        sc_lo = (pw & 0xFu)         | (((py >> 6u)  & 3u) << 4u);
-                        sc_hi = ((pw >> 8u) & 0xFu) | (((py >> 14u) & 3u) << 4u);
-                        mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
-                        mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
-                    }
                     float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
                     float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint sb_lo = pair * 2u, sb_hi = sb_lo + 1u;

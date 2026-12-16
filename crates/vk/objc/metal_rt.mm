@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <vector>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include "metal_rt.h"
@@ -403,6 +404,21 @@ extern "C" LmtlDevice* lmtl_device_create(char* err_out, size_t err_cap) {
         dev->info.max_threads_per_tg = (uint32_t)mtl.maxThreadsPerThreadgroup.width;
         dev->info.max_tg_mem_bytes = (uint32_t)mtl.maxThreadgroupMemoryLength;
         dev->info.recommended_ws = (uint64_t)mtl.recommendedMaxWorkingSetSize;
+        // Optional hard cap on the Metal residency working set: `LUNATIC_GPU_WS_MB=<MiB>`.
+        // `rebalance_import_residency_locked()` wires (`requestResidency`) every imported `.qsc`
+        // window up to `recommended_ws - 64 MiB`. On a 16 GiB Mac (`recommended_ws` = 11.84 GiB)
+        // a cap can leave imported weights outside the set. Metal 4 address-based
+        // dispatch cannot rely on those weights faulting in automatically.
+        if (const char* ws_mb = std::getenv("LUNATIC_GPU_WS_MB")) {
+            char* end = nullptr;
+            unsigned long long mb = std::strtoull(ws_mb, &end, 10);
+            if (end && end != ws_mb && mb >= 256) {
+                uint64_t cap = (uint64_t)mb << 20;
+                if (cap < dev->info.recommended_ws) {
+                    dev->info.recommended_ws = cap;
+                }
+            }
+        }
         dev->info.max_buf_len = (uint64_t)mtl.maxBufferLength;
         long ps = sysconf(_SC_PAGESIZE);
         dev->info.page_size = (ps > 0) ? (uint64_t)ps : 16384ull;
@@ -651,6 +667,16 @@ extern "C" void lmtl_buf_destroy(LmtlDevice* dev, LmtlBuf* buf) {
         buf->buf = nil;
         delete buf;
     }
+}
+
+extern "C" uint64_t lmtl_nonresident_import_bytes(LmtlDevice* dev) {
+    std::lock_guard<std::mutex> lk(dev->mu);
+    rebalance_import_residency_locked(dev);
+    uint64_t missing = 0;
+    for (auto* b : dev->import_bufs) {
+        if (!b->in_residency) missing += b->size;
+    }
+    return missing;
 }
 
 extern "C" void lmtl_buf_note_hotness(

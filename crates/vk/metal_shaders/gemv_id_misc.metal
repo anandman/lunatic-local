@@ -54,6 +54,12 @@ inline int sum4_i8(int a) {
     return (int(ab.x) + int(ab.y)) + (int(ab.z) + int(ab.w));
 }
 inline float4 unpack_iq_u8x4(uint gword, uint s4) {
+    if (FMT == 16u && M == 1u) {
+        // Spread four sign bits to byte LSBs. IQ2_XXS grid magnitudes
+        // are nonzero, so two's complement cannot carry across bytes.
+        uint neg = (s4 * 0x204081u) & 0x01010101u;
+        return float4(as_type<char4>((gword ^ (neg * 255u)) + neg));
+    }
     float4 f = float4(as_type<uchar4>(gword));
     uint4 sb = (uint4(s4) << uint4(31u, 30u, 29u, 28u)) & 0x80000000u;
     return as_type<float4>(as_type<uint4>(f) ^ sb);
