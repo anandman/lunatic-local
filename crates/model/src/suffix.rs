@@ -1,8 +1,8 @@
 //! Shadow-view suffix automaton drafter for lossless burst speculative verification.
 //!
 //! Combines four zero-VRAM CPU drafting sources with a strict confidence gate so wide
-//! verification (`W = 5..=32`) only fires on high-confidence continuations (never regressing
-//! fresh prose/code):
+//! verification only fires on high-confidence continuations. Backends can require
+//! longer matches when a rejected pass is expensive:
 //! 1. **Cursor lock-on**: O(1) continuation after `>= 4` accepted tokens when the bonus token
 //!    matches the next source token (`confident = len >= 5`).
 //! 2. **Recent-generation n-gram scan**: scans the last 2,048 emitted tokens for exact 4..=12-gram
@@ -281,6 +281,15 @@ impl SuffixDrafter {
     /// - Cursor lock-on is active (`>= 4` tokens accepted on the previous burst and bonus matched), OR
     /// - Exact suffix match length is `>= 8` tokens AND continuation has `>= 4` draft tokens (`total >= 5`).
     pub fn propose(&mut self, cur_tok: u32, max_total: usize) -> (Vec<u32>, bool) {
+        self.propose_with_min_match(cur_tok, max_total, 8)
+    }
+
+    /// Require a longer suffix for expensive verifiers. Explicit predictions
+    /// need half as much evidence; a verified cursor needs no new search.
+    pub(crate) fn propose_with_min_match(
+        &mut self, cur_tok: u32, max_total: usize, min_match: usize,
+    ) -> (Vec<u32>, bool) {
+        debug_assert!((8..=QUERY_TAIL).contains(&min_match));
         self.pending = None;
         if max_total < 5 {
             return (Vec::new(), false);
@@ -315,49 +324,49 @@ impl SuffixDrafter {
         query.extend_from_slice(&self.recent[self.recent.len() - tail_keep..]);
         query.push(cur_tok);
 
-        // 1b. Explicit OpenAI `"prediction"` SAM (`BurstEdit`, highest priority, `min_match = 4`).
+        // 1b. Explicit OpenAI `"prediction"` SAM (`BurstEdit`, highest priority).
         if let Some(ref psam) = self.pred_sam {
-            if let Some((ml, cont)) = psam.query_longest(&query, 4) {
+            if let Some((_, cont)) = psam.query_longest(&query, min_match / 2) {
                 let mut out = Vec::with_capacity(max_total);
                 out.push(cur_tok);
                 psam.slice_from(cont, max_draft, &mut out);
-                if ml >= 4 && out.len() >= 5 {
+                if out.len() >= 5 {
                     self.pending = Some(PendingCursor { kind: SourceKind::Pred, draft_start: cont, draft_len: out.len() - 1 });
                     return (out, true);
                 }
             }
         }
 
-        // 2. Recent-generation exact suffix lookup (last 2,048 tokens, longest match >= 8).
-        if let Some((ml, cont)) = self.query_recent(&query, 8) {
+        // 2. Recent-generation exact suffix lookup (last 2,048 tokens).
+        if let Some((_, cont)) = self.query_recent(&query, min_match) {
             let mut out = Vec::with_capacity(max_total);
             out.push(cur_tok);
             let end = (cont + max_draft).min(self.recent.len());
             out.extend_from_slice(&self.recent[cont..end]);
-            if ml >= 8 && out.len() >= 5 {
+            if out.len() >= 5 {
                 self.pending = Some(PendingCursor { kind: SourceKind::Recent, draft_start: cont, draft_len: out.len() - 1 });
                 return (out, true);
             }
         }
 
-        // 3. Raw prompt Suffix Automaton (confident when match_len >= 8).
-        if let Some((ml, cont)) = self.raw_sam.query_longest(&query, 8) {
+        // 3. Raw prompt suffix automaton.
+        if let Some((_, cont)) = self.raw_sam.query_longest(&query, min_match) {
             let mut out = Vec::with_capacity(max_total);
             out.push(cur_tok);
             self.raw_sam.slice_from(cont, max_draft, &mut out);
-            if ml >= 8 && out.len() >= 5 {
+            if out.len() >= 5 {
                 self.pending = Some(PendingCursor { kind: SourceKind::Raw, draft_start: cont, draft_len: out.len() - 1 });
                 return (out, true);
             }
         }
 
-        // 4. Shadow-view Suffix Automaton (JSON-escaped + unified diff views, match_len >= 8).
+        // 4. Shadow-view suffix automaton (JSON-escaped + unified diff views).
         if let Some(ref ssam) = self.shadow_sam {
-            if let Some((ml, cont)) = ssam.query_longest(&query, 8) {
+            if let Some((_, cont)) = ssam.query_longest(&query, min_match) {
                 let mut out = Vec::with_capacity(max_total);
                 out.push(cur_tok);
                 ssam.slice_from(cont, max_draft, &mut out);
-                if ml >= 8 && out.len() >= 5 {
+                if out.len() >= 5 {
                     self.pending = Some(PendingCursor { kind: SourceKind::Shadow, draft_start: cont, draft_len: out.len() - 1 });
                     return (out, true);
                 }
@@ -450,6 +459,37 @@ mod tests {
         let (burst2, conf2) = d.propose(prompt[33], 16);
         assert!(conf2, "expected O(1) cursor lock-on burst");
         assert_eq!(&burst2[..], &prompt[33..49]);
+    }
+
+    #[test]
+    fn wide_prompt_probe_then_locked_continuation() {
+        let prompt: Vec<u32> = (1..500).collect();
+        let mut d = SuffixDrafter::new(&prompt);
+        for &t in &prompt[..15] { d.push(t); }
+        assert!(!d.propose_with_min_match(prompt[15] + 1000, 64, 16).1);
+        let (probe, ok) = d.propose_with_min_match(prompt[15], 64, 16);
+        assert!(ok);
+        assert_eq!(probe, prompt[15..79]);
+        d.on_verified(63, prompt[79]);
+        for &t in &probe { d.push(t); }
+        let (wide, ok) = d.propose_with_min_match(prompt[79], 256, 16);
+        assert!(ok);
+        assert_eq!(wide, prompt[79..335]);
+        // A rejected draft cannot keep the cursor locked to the stale source.
+        d.on_verified(0, 12345);
+        assert!(!d.propose_with_min_match(12345, 256, 16).1);
+    }
+
+    #[test]
+    fn wide_prediction_needs_eight_tokens_and_raw_needs_sixteen() {
+        let src: Vec<u32> = (1..400).collect();
+        let mut raw = SuffixDrafter::new(&src);
+        let mut pred = SuffixDrafter::new(&[]).with_prediction(Some(&src));
+        for &t in &src[..7] { raw.push(t); pred.push(t); }
+        assert!(!raw.propose_with_min_match(src[7], 256, 16).1);
+        let (draft, ok) = pred.propose_with_min_match(src[7], 256, 16);
+        assert!(ok);
+        assert_eq!(draft, src[7..263]);
     }
 
     #[test]

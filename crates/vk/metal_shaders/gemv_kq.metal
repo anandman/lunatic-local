@@ -21,6 +21,9 @@ using namespace metal;
 #ifndef SPEC_4
 #define SPEC_4 0u
 #endif
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
 
 constexpr constant uint FORMAT = SPEC_0;
 constexpr constant uint CB     = SPEC_1;
@@ -76,7 +79,7 @@ kernel void main0(
 ) {
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
-    constexpr uint SH_SB     = (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
+    constexpr uint SH_SB     = SPEC_5 ? SPEC_5 * 8u : (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
     constexpr uint TILE_K    = (M == 1u) ? 16u : ((M <= 4u) ? 8u : ((M <= 8u) ? 4u : 2u));
     threadgroup half2 sh_af[SH_SB * SB_STRIDE];
     threadgroup float sh_sa[SH_SB];
@@ -94,8 +97,9 @@ kernel void main0(
     if (!row_valid) return;
 #endif
 
-    uint AB  = pc.n_blocks * 64u;
-    uint ABs = pc.n_blocks * 8u;
+    uint nb = SPEC_5 ? SPEC_5 : pc.n_blocks;
+    uint AB  = nb * 64u;
+    uint ABs = nb * 8u;
     float acc[M];
     #pragma unroll
     for (uint m0 = 0u; m0 < M; ++m0) acc[m0] = 0.0f;
@@ -106,8 +110,8 @@ kernel void main0(
     #if SPEC_0 == 5u
     uint pair  = sub16 >> 2u;
     uint qlane = sub16 & 3u;
-    uint cbase_u32 = row * pc.n_blocks * 32u;
-    uint pbase_u32 = row * pc.n_blocks * 4u;
+    uint cbase_u32 = row * nb * 32u;
+    uint pbase_u32 = row * nb * 4u;
     #elif SPEC_0 == 6u
     uint pair  = sub16 >> 2u;
     uint qlane = sub16 & 3u;
@@ -121,8 +125,8 @@ kernel void main0(
     uint pbase     = row * pc.n_blocks * PB;
     #endif
 
-    for (uint k_tile = 0u; k_tile < pc.n_blocks; k_tile += TILE_K) {
-        uint tile_blks   = min(TILE_K, pc.n_blocks - k_tile);
+    for (uint k_tile = 0u; k_tile < nb; k_tile += TILE_K) {
+        uint tile_blks   = min(TILE_K, nb - k_tile);
         uint words_per_m = tile_blks * 64u;
         #pragma unroll
         for (uint m_i = 0u; m_i < M; ++m_i) {
@@ -160,23 +164,19 @@ kernel void main0(
                 uint tb = lb_off + lb2;
                 if (tb < tile_blks) {
                     uint b = k_tile + tb;
-                    #if SPEC_0 == 5u
+                    #if SPEC_0 == 5u || SPEC_0 == 6u
                     uint4 pv = *reinterpret_cast<device const uint4*>(params + pbase_u32 + b * 4u);
                     half2 d_dm = as_type<half2>(pv.x);
                     float d = float(d_dm.x), dmin = float(d_dm.y);
-                    uint sc_lo, mn_lo, sc_hi, mn_hi;
-                    if (pair < 2u) {
-                        uint sh16 = pair * 16u;
-                        sc_lo = (pv.y >> sh16) & 63u;        sc_hi = (pv.y >> (sh16 + 8u)) & 63u;
-                        mn_lo = (pv.z >> sh16) & 63u;        mn_hi = (pv.z >> (sh16 + 8u)) & 63u;
-                    } else {
-                        uint sh16 = (pair - 2u) * 16u;
-                        uint pw = pv.w >> sh16, py = pv.y >> sh16, pz = pv.z >> sh16;
-                        sc_lo = (pw & 0xFu)         | (((py >> 6u)  & 3u) << 4u);
-                        sc_hi = ((pw >> 8u) & 0xFu) | (((py >> 14u) & 3u) << 4u);
-                        mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
-                        mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
-                    }
+                    // Unpack the high four 6-bit scales/mins in parallel, then
+                    // select the pair without divergent control flow.
+                    uint scales = pair < 2u ? pv.y : (pv.w & 0x0f0f0f0fu) | ((pv.y >> 2u) & 0x30303030u);
+                    uint mins = pair < 2u ? pv.z : ((pv.w >> 4u) & 0x0f0f0f0fu) | ((pv.z >> 2u) & 0x30303030u);
+                    uint shift = (pair & 1u) * 16u;
+                    uint sc_lo = (scales >> shift) & 63u, sc_hi = (scales >> (shift + 8u)) & 63u;
+                    uint mn_lo = (mins >> shift) & 63u, mn_hi = (mins >> (shift + 8u)) & 63u;
+                    #endif
+                    #if SPEC_0 == 5u
                     float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
                     float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint2 qw  = *reinterpret_cast<device const uint2*>(codes + cbase_u32 + b * 32u + sub16 * 2u);
@@ -200,22 +200,6 @@ kernel void main0(
                         acc[m2] = fma(sh_sa[sb_t + sb_hi], fma(dl_hi, (ph.x + ph.y) + (ph.z + ph.w), -ml_hi * sh_sum[sb_t + sb_hi]), acc[m2]);
                     }
                     #elif SPEC_0 == 6u
-                    uint4 pv = *reinterpret_cast<device const uint4*>(params + pbase_u32 + b * 4u);
-                    half2 d_dm = as_type<half2>(pv.x);
-                    float d = float(d_dm.x), dmin = float(d_dm.y);
-                    uint sc_lo, mn_lo, sc_hi, mn_hi;
-                    if (pair < 2u) {
-                        uint sh16 = pair * 16u;
-                        sc_lo = (pv.y >> sh16) & 63u;        sc_hi = (pv.y >> (sh16 + 8u)) & 63u;
-                        mn_lo = (pv.z >> sh16) & 63u;        mn_hi = (pv.z >> (sh16 + 8u)) & 63u;
-                    } else {
-                        uint sh16 = (pair - 2u) * 16u;
-                        uint pw = pv.w >> sh16, py = pv.y >> sh16, pz = pv.z >> sh16;
-                        sc_lo = (pw & 0xFu)         | (((py >> 6u)  & 3u) << 4u);
-                        sc_hi = ((pw >> 8u) & 0xFu) | (((py >> 14u) & 3u) << 4u);
-                        mn_lo = ((pw >> 4u) & 0xFu) | (((pz >> 6u)  & 3u) << 4u);
-                        mn_hi = ((pw >> 12u)& 0xFu) | (((pz >> 14u) & 3u) << 4u);
-                    }
                     float dl_lo = d * float(sc_lo), ml_lo = (qlane == 0u) ? (dmin * float(mn_lo)) : 0.0f;
                     float dl_hi = d * float(sc_hi), ml_hi = (qlane == 0u) ? (dmin * float(mn_hi)) : 0.0f;
                     uint sb_lo = pair * 2u, sb_hi = sb_lo + 1u;
@@ -274,7 +258,7 @@ kernel void main0(
                 }
             }
         }
-        if (k_tile + TILE_K < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_tile + TILE_K < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (!row_valid) return;
 #else

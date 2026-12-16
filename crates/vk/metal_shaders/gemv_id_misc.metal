@@ -14,6 +14,14 @@ using namespace metal;
 #define SPEC_1 1u
 #endif
 
+// Flint IQ2_XXS expert decode specializes K/256 and threadgroup width.
+#ifndef SPEC_2
+#define SPEC_2 0u
+#endif
+#ifndef SPEC_3
+#define SPEC_3 256u
+#endif
+constexpr constant uint WG = SPEC_3;
 constexpr constant uint FMT = SPEC_0;
 constexpr constant uint M   = SPEC_1;
 
@@ -54,6 +62,13 @@ inline int sum4_i8(int a) {
     return (int(ab.x) + int(ab.y)) + (int(ab.z) + int(ab.w));
 }
 inline float4 unpack_iq_u8x4(uint gword, uint s4) {
+    if (M == 1u && FMT >= 13u && FMT <= 16u) {
+        // IQ3_XXS, IQ2_S, IQ2_XS and IQ2_XXS: spread four sign bits to
+        // byte LSBs. All grid magnitudes are in 1..127, so negating
+        // selected bytes in two's complement cannot carry across bytes.
+        uint neg = (s4 * 0x204081u) & 0x01010101u;
+        return float4(as_type<char4>((gword ^ (neg * 255u)) + neg));
+    }
     float4 f = float4(as_type<uchar4>(gword));
     uint4 sb = (uint4(s4) << uint4(31u, 30u, 29u, 28u)) & 0x80000000u;
     return as_type<float4>(as_type<uint4>(f) ^ sb);
@@ -174,13 +189,14 @@ kernel void main0(
     uint ao0 = as0 * pc.act_stride_u32;
     uint so0 = as0 * pc.sa_stride;
 
-    constexpr uint K_WORDS_HALF = (M >= 2u) ? 2048u : 1024u; // M==1: 11.6 KiB (2-3 WGs/core); M>=2: 20.1 KiB (< 32 KiB!)
+    constexpr uint K_WORDS_HALF = SPEC_2 != 0u ? SPEC_2 * 64u : (M >= 2u) ? 2048u : 1024u; // M==1: 11.6 KiB (2-3 WGs/core); M>=2: 20.1 KiB (< 32 KiB!)
     constexpr uint K_WORDS_I8   = 2048u;
     constexpr uint SB_STRIDE    = 17u;
     threadgroup uint  sh_grid[512]; // 2,048 B: aliases pair_tab[256] (FMT 1..3) or IQ3/IQ2 codebook grids (FMT 8,13,15,16)!
     threadgroup uchar sh_ksigns[128];
+    threadgroup uint2 sh_neg[128];
     threadgroup half2 sh_af[(K_WORDS_HALF >> 3u) * SB_STRIDE];
-    threadgroup float sh_sa[256];
+    threadgroup float sh_sa[SPEC_2 != 0u ? SPEC_2 * 8u : 256u];
     threadgroup half2* pair_tab = reinterpret_cast<threadgroup half2*>(sh_grid);
     threadgroup int*   sh_ai8   = reinterpret_cast<threadgroup int*>(sh_af);
 
@@ -198,6 +214,12 @@ kernel void main0(
         sh_grid[tid]        = tab[648u + tid];
         sh_grid[tid + 256u] = tab[648u + 256u + tid];
         if (tid < 128u) sh_ksigns[tid] = uchar(tab[8u + tid]);
+    } else if (FMT == 16u && M == 1u) {
+        if (tid < 256u) reinterpret_cast<threadgroup uint2*>(sh_grid)[tid] = uint2(tab[136u + tid], tab[392u + tid]);
+        if (tid < 128u) {
+            uint signs = tab[8u + tid];
+            sh_neg[tid] = (uint2(signs & 15u, signs >> 4u) * 0x204081u) & 0x01010101u;
+        }
     } else if (FMT == 16u) {
         sh_grid[tid]        = tab[136u + tid];
         sh_grid[tid + 256u] = tab[392u + tid];
@@ -208,12 +230,13 @@ kernel void main0(
         ? (pc.n_blocks * 8u) : (pc.n_blocks * 64u);
     uint k_sc  = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT >= 19u)
         ? pc.n_blocks        : (pc.n_blocks * 8u);
+    if (SPEC_2 != 0u) { k_u32 = SPEC_2 * 64u; k_sc = SPEC_2 * 8u; }
     bool use_sh       = (cnt == 1u) && (k_u32 <= K_WORDS_HALF);
     bool use_sh_multi = (cnt > 1u)  && (cnt * k_u32 <= K_WORDS_HALF);
     bool use_sh_i8    = (cnt > 1u)  && (!use_sh_multi) && (cnt * k_u32 <= K_WORDS_I8);
 
     if (use_sh) {
-        for (uint i = tid; i < k_u32; i += 256u) {
+        for (uint i = tid; i < k_u32; i += WG) {
             uint sb    = i >> 3u;
             uint in_sb = (i & 7u) * 2u;
             char4 c4 = as_type<char4>(act[ao0 + i]);
@@ -246,7 +269,7 @@ kernel void main0(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint row = wg_id.x * 8u + sg_id;
+    uint row = wg_id.x * (WG / 32u) + sg_id;
     bool row_valid = (row < pc.n_rows);
     uint total_row = row_valid ? (eid * pc.n_rows + row) : 0u;
     if (!row_valid && !(M >= 4u && (FMT == 2u || FMT == 8u || FMT == 13u || FMT == 15u || FMT == 16u))) return;
@@ -1035,6 +1058,23 @@ kernel void main0(
             }
         }
         if (ktile && b_tile + tile_blks < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+#elif SPEC_0 == 16u && SPEC_1 == 1u
+    uint ib = (lane & 15u) >> 1u, h = lane & 1u;
+    uint nb = SPEC_2 != 0u ? SPEC_2 : pc.n_blocks;
+    for (uint b = lane >> 4u; b < nb; b += 2u) {
+        uint index = total_row * nb + b;
+        uint2 u2 = reinterpret_cast<device const uint2*>(codes)[index * 8u + ib];
+        float d = float(reinterpret_cast<device const half*>(params)[index]);
+        float db = d * (0.5f + float(u2.y >> 28u)) * 0.25f;
+        uint idx = u2.x >> (16u * h), signs = u2.y >> (14u * h);
+        uint i0 = idx & 255u, i1 = (idx >> 8u) & 255u;
+        uint2 s0 = sh_neg[signs & 127u], s1 = sh_neg[(signs >> 7u) & 127u];
+        uint2 lo = (reinterpret_cast<threadgroup uint2*>(sh_grid)[i0] ^ (s0 * 255u)) + s0;
+        uint2 hi = (reinterpret_cast<threadgroup uint2*>(sh_grid)[i1] ^ (s1 * 255u)) + s1;
+        accum_sub16_f4<M>(float4(as_type<char4>(lo.x)), float4(as_type<char4>(lo.y)),
+            float4(as_type<char4>(hi.x)), float4(as_type<char4>(hi.y)), db, b * 8u + ib, h,
+            cnt, k_sc, k_u32, use_sh, false, false, sh_af, sh_sa, sh_ai8, act, asc, ao, so, acc_m);
     }
 #elif SPEC_0 == 14u || SPEC_0 == 15u || SPEC_0 == 16u
     // FMT == 14u: IQ2_S (64B+18B), 15u: IQ2_XS (64B+10B), 16u: IQ2_XXS (64B+2B); 16 lanes/block + sh_grid + K-tiled sh_af SRAM!

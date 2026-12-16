@@ -766,6 +766,21 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
 | **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
 
+### Flint v1.1 on a 16 GiB M4 (experimental mixed precision)
+
+The [Flint M4 recipe](recipes/flint-v1.1/flint-v1.1-m4-16gb.md) combines an `i1-IQ2_XXS` base with higher-precision dense weights from Unsloth’s `UD-IQ2_XXS`. The overlay keeps the original routed experts and adds about 2.5 GB on disk including its sidecar. These are `perf_flint` measurements with speculative decoding disabled (`LUNATIC_SUFFIX=0`), not a cross-engine comparison.
+
+| Prompt / output tokens | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|
+| 128 / 64 | 291.9 | **50.2** |
+| 1,792 / 64 | **411.6** | 46.1 |
+
+The base alone reached 53.7 tok/s at 128 / 64 but produced repetitive text. The mixed model answered a factual HTTP smoke test correctly. Batched prefill and sequential decode matched **12 of 16** greedy tokens on the 64-token parity test, so the paths are not bit-identical.
+
+An optional [Q4_K speed profile](recipes/flint-v1.1/flint-v1.1-m4-16gb.md#experimental-60-toks-profile-metal-4-short-contexts) reached **59.92 tok/s** median wall-clock decode at pp128/tg64 without speculation. It requantizes the dense weights and uses F16 KV. Its pp64 prefill-vs-step agreement was lower (2/16).
+
+For a [high-reuse function rename](recipes/flint-v1.1/flint-v1.1-m4-16gb.md#wide-speculative-decoding-for-code-edits), greedy Q4_K decode reached **203.0 tok/s** using the prompt alone and **241.6 tok/s** with the original file as `prediction`, versus 57.1 tok/s without speculation. Both matched all 384 scalar tokens in this test. These are decode rates, not general chat or end-to-end HTTP rates.
+
 ### Qwen4 & Swift-Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B` & `Swift-Qwen4-35B-A3B-GSQ-RCO`) Apple Silicon Metal 4 & UMA Architecture
 
 ```bash

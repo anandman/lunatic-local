@@ -179,8 +179,15 @@ impl FlDenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
+                #[cfg(target_os = "macos")]
+                if self.canon == Canonical::Q4K && matches!(self.k, 1024 | 2048 | 4096) {
+                    let (p, gx) = pipe_flint_q4k(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1));
+                }
+                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
             Canonical::F16 | Canonical::Bf16 if x_f32 != i_dummy => {
@@ -322,19 +329,6 @@ impl FlExpsW {
                 } else {
                     self.k / other.block_elems() as u32
                 };
-                let p = pipe_id_misc_m_tab(
-                    gpu,
-                    fmt,
-                    1,
-                    &keep[self.ci],
-                    &keep[self.pi],
-                    &keep[q8],
-                    &keep[sa],
-                    &keep[ids],
-                    &keep[rw],
-                    &keep[out],
-                    &keep[i_tab],
-                )?;
                 let pc = PcIdMisc {
                     n_rows: self.rows,
                     n_blocks: nb,
@@ -342,6 +336,18 @@ impl FlExpsW {
                     sa_stride: if apply_rw != 0 { self.k / 32 } else { 0 },
                     apply_rw,
                 };
+                #[cfg(target_os = "macos")]
+                if other == Canonical::Iq2Xxs && matches!(nb, 2 | 8) {
+                    let (p, gx) = pipe_flint_iq2xxs(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                        &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, k_exp));
+                }
+                let p = pipe_id_misc_m_tab(
+                    gpu, fmt, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                )?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), k_exp))
             }
             other => bail!("FlExpsW unsupported quant {other:?}"),
@@ -407,7 +413,8 @@ struct FlPrefill {
     n_kv: u32,
     hd: u32,
     attn_bq: u32,
-    // Burst speculative verification head (`w <= 16` -> `[w]` greedy argmax tokens in 1 WMMA pass!)
+    // One greedy argmax per verifier input, in 32-row LM-head tiles.
+    ver_cap: usize,
     ver_norm_pi: usize,
     ver_out_pi: usize,
     ver_am_pi: usize,
@@ -427,7 +434,17 @@ struct FlPrefixSlot {
     i_swa_kv_copy: usize,
 }
 
+/// Greedy prompt-lookup statistics for the last generate_stream request.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FlintSpecStats {
+    pub passes: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub widest: usize,
+}
+
 pub struct FlintGpu {
+    pub last_spec: FlintSpecStats,
     pub cfg: FlintConfig,
     pub ctx: u32,
     pub kv_q8: bool,
@@ -453,10 +470,54 @@ pub struct FlintGpu {
     next_prefix_evict: usize,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
+    // Must drop after every buffer importing the overlay's mapped weights.
+    _dense_sc: Option<Sidecar>,
 }
 
 impl FlintGpu {
     pub fn new(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::new_with_dense(g, cfg, sc, gpu, ctx, None)
+    }
+
+    /// Mix dense weights from a second quant of the same Flint checkpoint.
+    /// Norms, routers and routed experts always come from the base model.
+    pub fn new_with_dense(
+        g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        dense_path: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let env_path = std::env::var_os("FLINT_DENSE_OVERRIDE").map(std::path::PathBuf::from);
+        let overlay = if let Some(path) = dense_path.or(env_path.as_deref()) {
+            let alt = Gguf::open(path).context("opening Flint dense override")?;
+            let alt_cfg = FlintConfig::from_gguf(&alt)?;
+            if alt_cfg.n_layer != cfg.n_layer || alt.vocab.tokens != g.vocab.tokens {
+                bail!("Flint dense override must match the base layer count and vocabulary");
+            }
+            // Validate before building a potentially large cache. Missing dense
+            // tensors are rejected by upload_fl_dense, never silently substituted.
+            for t in &alt.tensors {
+                if let Some(base) = g.tensors.iter().find(|x| x.name == t.name) {
+                    if base.dims != t.dims {
+                        bail!("Flint dense override: shape mismatch for {}", t.name);
+                    }
+                }
+            }
+            let cache = path.with_extension("qsc");
+            if cache == g.path.with_extension("qsc") || cache == path {
+                bail!("Flint dense override needs its own GGUF and sidecar path");
+            }
+            let align = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+            let alt_sc = match Sidecar::open(&cache) {
+                Ok(s) if !s.needs_rebuild(&alt) && s.header().align >= align => s,
+                _ => {
+                    sidecar::build(&alt, &cache, align)?;
+                    Sidecar::open(&cache)?
+                }
+            };
+            Some((alt, alt_sc))
+        } else {
+            None
+        };
+        let (dense_g, dense_sc) = overlay.as_ref().map(|(g, sc)| (g, sc)).unwrap_or((g, sc));
         let e = cfg.n_embd as usize;
         let nh = cfg.n_head as usize;
         let nkv = cfg.n_kv as usize;
@@ -488,6 +549,7 @@ impl FlintGpu {
         let i_one_f32 = upload_f32(&mut keep, gpu, &[1.0f32; 8])?;
         let i_tab = upload_u32(&mut keep, gpu, &kernels::tables_u32())?;
         let upload_fl_dense = |keep: &mut Vec<Buf>, name: &str| -> Result<FlDenseW> {
+            let (g, sc) = (dense_g, dense_sc);
             let w = FlDenseW::upload(gpu, g, sc, keep, i_dummy, name)?;
             if w.canon == Canonical::F32 {
                 // Convert rare F32 dense projections to F16 so q8-only decode slots (`w_o`, `w_down`, post-MoE layers) work natively.
@@ -541,10 +603,14 @@ impl FlintGpu {
         let w_output = upload_fl_dense(&mut keep, "output.weight")?;
 
         // Pin token_embd on host RAM (~327 MB) and immediately release GGUF/sidecar page cache!
-        let te = g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
+        let te = dense_g.tensors.iter().find(|t| t.name == "token_embd.weight").context("missing token_embd")?;
         let emb_canon = Canonical::from_ggml(te.ty.context("unknown emb type")?).context("unmapped emb type")?;
         let emb_row_bytes = (e / emb_canon.block_elems() as usize) * emb_canon.block_bytes() as usize;
-        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let emb_bytes = dense_g.tensor_bytes("token_embd.weight")?.to_vec();
+        if overlay.is_some() {
+            dense_g.advise_dontneed();
+            dense_sc.advise_dontneed_all();
+        }
         g.advise_dontneed();
         sc.advise_dontneed_all();
 
@@ -590,7 +656,8 @@ impl FlintGpu {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8)
-            .clamp(1, 16);
+            // flint_attn.metal's partial reducer has eight entries per head.
+            .clamp(1, if cfg!(target_os = "macos") { 8 } else { 16 });
         let i_part_o = alloc_f32(&mut keep, gpu, max_sk * nh * hd)?;
         let i_part_ml = alloc_f32(&mut keep, gpu, max_sk * nh * 2)?;
         let i_attn_q8 = alloc_bytes(&mut keep, gpu, (nh * hd) as u64)?;
@@ -756,11 +823,22 @@ impl FlintGpu {
             None
         };
 
+        // Flint dispatches all layers in one submission. Metal GPU addresses
+        // outside the residency set can silently read as zeros, including the head.
+        #[cfg(target_os = "macos")]
+        {
+            let missing = gpu.nonresident_import_bytes();
+            if missing != 0 {
+                bail!("Flint: {} MiB of imports outside Metal residency; reduce --ctx or slots, remove LUNATIC_GPU_WS_MB, or use a smaller quant", missing.div_ceil(1 << 20));
+            }
+        }
+
         Ok(Self {
             cfg: cfg.clone(),
             ctx: ctx_aligned,
             kv_q8,
             last_prefix_hit: 0,
+            last_spec: FlintSpecStats::default(),
             pipes,
             keep,
             steps_m1,
@@ -782,6 +860,7 @@ impl FlintGpu {
             next_prefix_evict: 0,
             prediction_tokens: None,
             shadow_views: Vec::new(),
+            _dense_sc: overlay.map(|(_, sc)| sc),
         })
     }
 
@@ -830,8 +909,13 @@ impl FlintGpu {
         let i_pf_v = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
         let i_pf_sub = alloc_f32(&mut bufs, gpu, n_cap * e)?; // attn_out / dense_down / sh_down
         // Unioned scratch:
-        // big0: dense gate [n_cap, 6144] f32 | exp_down_f16 [n_cap*6, 2048] f16
-        let i_big0 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * e / 2))?;
+        // The last FFN finishes before the verification head. Reuse its scratch
+        // rather than pinning a separate [window, vocab] logits allocation.
+        let ver_cap = std::env::var("FLINT_SPEC_WINDOW").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32).clamp(32, 256).min(n_cap);
+        let ffn_words = (n_cap * n_ff).max(n_cap * k_exp * e / 2);
+        let i_big0 = alloc_f32(&mut bufs, gpu, ffn_words.max(ver_cap * vocab))?;
         // big1: dense up [n_cap, 6144] f32 | moe_gate_f16 [n_cap*6, 512] f16
         let i_big1 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * n_ff_exp / 2))?;
         // med0: attn_f16 [n_cap, 4096] f16 | dense_mid_f16 [n_cap, 6144] f16 | moe_mid_f16 [n_cap*6, 512] f16
@@ -970,9 +1054,9 @@ impl FlintGpu {
         let p_cp = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_COPY_LAST, kv_q8, &bufs[i_pf_h], &keep[i_h_m1], d, d, d, d, d, d)?);
         steps.push(FlPfStep::CopyLast { pi: p_cp, n_embd: e as u32, bar: true });
 
-        // Burst speculative verification head (`w <= 32` -> final RMSNorm_F16 + XMX/WMMA lm_head + multi-row argmax)
-        let i_ver_logits = alloc_f32(&mut bufs, gpu, 32 * vocab)?;
-        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 32)?;
+        // Burst verification head: final RMSNorm_F16 + tiled LM head + multi-row argmax.
+        let i_ver_logits = i_big0;
+        let i_ver_argmax = alloc_f32(&mut bufs, gpu, ver_cap)?;
         let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
         let ver_out_ws = if w_out.canon == Canonical::Nvfp4 { &keep[w_out.i_ws] } else { &keep[i_tab] };
         let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 32, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
@@ -998,6 +1082,7 @@ impl FlintGpu {
             n_kv: nkv as u32,
             hd: hd as u32,
             attn_bq,
+            ver_cap,
             ver_norm_pi,
             ver_out_pi,
             ver_am_pi,
@@ -1111,6 +1196,14 @@ impl FlintGpu {
         Ok((out_tok[0], secs))
     }
 
+    /// `M = 1` step returning `(predicted_next_token, logits[..vocab_size], gpu_secs)` for PPL/NLL.
+    pub fn step_logits(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, Vec<f32>, f64)> {
+        let (pred, secs) = self.step(gpu, tok, pos)?;
+        let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
+        gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        Ok((pred, logits, secs))
+    }
+
     /// Batched XMX Cooperative Matrix prefill returning `(predicted_next_token, gpu_secs)`.
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32]) -> Result<(u32, f64)> {
         if prompt.is_empty() {
@@ -1124,6 +1217,11 @@ impl FlintGpu {
         let chunk_cap = self.prefill.as_ref().map(|p| p.n_cap).unwrap_or(1024);
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
+        // Reuse expert weights across the full allocated tile on Metal. Keep
+        // Vulkan submissions short for Linux DRM watchdogs. Zero cannot advance.
+        let default_cap = if cfg!(target_os = "macos") { chunk_cap } else { 512 };
+        let env_cap = std::env::var("FLINT_PF_CHUNK").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(default_cap);
 
         while off < prompt.len() {
             let rem = prompt.len() - off;
@@ -1137,9 +1235,7 @@ impl FlintGpu {
                 }
                 continue;
             }
-            // Keep every single Vulkan submit well below the Linux DRM/AMDGPU job timeout (~2s)!
-            let env_cap: usize = std::env::var("FLINT_PF_CHUNK").ok().and_then(|s| s.parse().ok()).unwrap_or(512);
-            let safe_cap = if pos >= 49152 { 512 } else if pos >= 16384 { env_cap.min(1024) } else { env_cap.min(chunk_cap) };
+            let safe_cap = if pos >= 49152 { env_cap.min(512) } else if pos >= 16384 { env_cap.min(1024) } else { env_cap };
             let chunk_n = rem.min(chunk_cap).min(safe_cap);
             let slice = &prompt[off..off + chunk_n];
             let mut h_in = vec![0.0f32; chunk_n * e];
@@ -1254,6 +1350,7 @@ impl FlintGpu {
 
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
+        self.last_spec = FlintSpecStats::default();
         let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
         let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
@@ -1261,19 +1358,27 @@ impl FlintGpu {
             let mut suffix = SuffixDrafter::new(&self.tok_hist)
                 .with_prediction(pred_tokens.as_deref())
                 .with_shadow_views(&shadow_views);
+            let cap = self.prefill.as_ref().unwrap().ver_cap;
+            // A Metal MoE pass costs several scalar steps even for tiny drafts.
+            // Probe prompt matches before going wide. Explicit predictions are
+            // already a strong hint; back off either source on a bad guess.
+            let wide = cap > 32;
+            let min_width = if wide { 32 } else { 5 };
+            let mut window = if pred_tokens.is_some() { cap } else { cap.min(64) };
+            let mut retry_at = 0;
             let mut cur_tok = next_tok;
             while emitted < max_new {
                 emitted += 1;
                 if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
                     break;
                 }
-                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(32);
-                let (burst, confident) = if rem_budget >= 5 {
-                    suffix.propose(cur_tok, rem_budget)
+                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(window);
+                let (burst, confident) = if rem_budget >= min_width && emitted >= retry_at {
+                    suffix.propose_with_min_match(cur_tok, rem_budget, if wide { 16 } else { 8 })
                 } else {
                     (Vec::new(), false)
                 };
-                if confident && burst.len() >= 5 {
+                if confident && burst.len() >= min_width {
                     let prop_w = burst.len();
                     let (ver_toks, secs) = self.verify_burst(gpu, &burst, pos)?;
                     dec_gpu_secs += secs;
@@ -1283,8 +1388,23 @@ impl FlintGpu {
                     }
                     let bonus = ver_toks[n_acc];
                     suffix.on_verified(n_acc, bonus);
+                    if wide {
+                        if n_acc < 12 {
+                            retry_at = emitted + n_acc + 16;
+                            window = 32;
+                        } else if n_acc + 1 == prop_w {
+                            window = cap;
+                        } else {
+                            window = cap.min(64);
+                        }
+                    }
+                    self.last_spec.passes += 1;
+                    self.last_spec.drafted += prop_w - 1;
+                    self.last_spec.widest = self.last_spec.widest.max(prop_w);
+                    let start = pos as usize;
                     let mut stopped = false;
                     for &t in &burst[1..=n_acc] {
+                        self.last_spec.accepted += 1;
                         suffix.push(cur_tok);
                         pos += 1;
                         cur_tok = t;
@@ -1294,13 +1414,17 @@ impl FlintGpu {
                             break;
                         }
                     }
-                    if stopped {
-                        break;
+                    if !stopped {
+                        suffix.push(cur_tok);
+                        pos += 1;
                     }
-                    suffix.push(cur_tok);
-                    pos += 1;
-                    self.tok_hist.truncate(pos as usize);
-                    self.gpu_kv_tokens.truncate(pos as usize);
+                    // The verifier wrote the whole draft. Publish only consumed
+                    // inputs, even when the sink stopped mid-burst. As in step(),
+                    // the last emitted token is not yet part of the cached prefix.
+                    let committed = &burst[..pos as usize - start];
+                    self.tok_hist.extend_from_slice(committed);
+                    self.record_kv_written(start, committed);
+                    if stopped { break; }
                     cur_tok = bonus;
                 } else {
                     let (arg, secs) = self.step(gpu, cur_tok, pos)?;
@@ -1332,9 +1456,13 @@ impl FlintGpu {
         Ok((prefill_secs, dec_gpu_secs, emitted))
     }
 
-    /// Verify a burst of `w` (`2..=32`) tokens at `pos` in ONE XMX/WMMA pass, returning `[w]` greedy argmax predictions.
+    /// Verify the draft in one causal pass. The caller commits the accepted prefix.
     fn verify_burst(&mut self, gpu: &Gpu, toks: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
         let w = toks.len();
+        let cap = self.prefill.as_ref().context("prefill required for verify_burst")?.ver_cap;
+        if w == 0 || w > cap || w > self.ctx.saturating_sub(pos) as usize {
+            bail!("invalid Flint verification width {w} at position {pos}");
+        }
         let e = self.cfg.n_embd as usize;
         let mut h_in = vec![0.0f32; w * e];
         for (mi, &tok) in toks.iter().enumerate() {
@@ -1347,11 +1475,6 @@ impl FlintGpu {
         let secs = pf.run_verify(gpu, w)?;
         let mut out_toks = vec![0u32; w];
         gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
-        if self.tok_hist.len() < pos as usize + w {
-            self.tok_hist.resize(pos as usize + w, 0);
-        }
-        self.tok_hist[pos as usize..pos as usize + w].copy_from_slice(toks);
-        self.record_kv_written(pos as usize, toks);
         Ok((out_toks, secs))
     }
 
@@ -1403,15 +1526,17 @@ impl FlintGpu {
                     let nr = u32::from_le_bytes(push[0..4].try_into().unwrap());
                     let arw = u32::from_le_bytes(push[16..20].try_into().unwrap());
                     if *gy > 1 {
-                        if arw != 0 { "nvfp4_exps_down" } else { "nvfp4_exps_gu" }
+                        if arw != 0 { "exps_down" } else { "exps_gu" }
                     } else if nr > 100_000 {
-                        "nvfp4_lm_head"
+                        "lm_head"
                     } else if nr == 2048 {
-                        "nvfp4_dense_down_wo"
+                        "dense_down_wo"
                     } else {
-                        "nvfp4_dense_qkv_gu"
+                        "dense_qkv_gu"
                     }
                 }
+                8 | 12 if *gx > 12_500 => "lm_head",
+                8 | 12 => "dense_kq_q8",
                 28 => "flint_attn_xmx",
                 32 => {
                     let op = u32::from_le_bytes(push[0..4].try_into().unwrap());
@@ -1523,6 +1648,13 @@ impl FlPrefill {
 
     fn run_verify(&mut self, gpu: &Gpu, w: usize) -> Result<f64> {
         if !self.ver_cmds.contains_key(&w) {
+            // A recorded graph contains every layer. Bound the cache for requests
+            // with many different partial tails; prefer keeping full windows.
+            if self.ver_cmds.len() >= 8 {
+                if let Some(key) = self.ver_cmds.keys().copied().find(|&k| k != self.ver_cap && k != 32) {
+                    self.ver_cmds.remove(&key);
+                }
+            }
             let (mut pushes, mut meta) = self.build_dispatches(w);
             // Replace CopyLast with multi-row RMSNorm_F16 -> WMMA lm_head -> multi-row argmax!
             pushes.pop();
@@ -1532,7 +1664,7 @@ impl FlPrefill {
             meta.push((self.ver_norm_pi, 1, w32, 1, true, "ver_norm"));
             let pc_lm = PcQ4Mm { m: self.ver_vocab, n: w32, k: self.ver_embd, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), 1, 1, true, "ver_lm"));
+            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), w32.div_ceil(32), 1, true, "ver_lm"));
             pushes.push(q4_op_push(FL_OP_ARGMAX_ROWS, self.ver_vocab, 0, 0, 0, 0, 0.0, 0.0));
             meta.push((self.ver_am_pi, 1, w32, 1, true, "ver_am"));
             let items: Vec<Item> = meta
