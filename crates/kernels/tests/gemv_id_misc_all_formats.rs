@@ -88,6 +88,146 @@ fn sanitize_halves(raw: &mut [u8]) {
 }
 
 #[test]
+fn packed_signs_match_every_grid_word() {
+    use quant::ggml_tables::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3XXS_GRID};
+    let iq2 = IQ2S_GRID.iter().chain(&IQ2XS_GRID).chain(&IQ2XXS_GRID);
+    for word in iq2.flat_map(|&v| [v as u32, (v >> 32) as u32]).chain(IQ3XXS_GRID) {
+        for signs in 0u32..16 {
+            let neg = (signs * 0x204081) & 0x01010101;
+            let packed = (word ^ (neg * 255)).wrapping_add(neg);
+            for (i, magnitude) in word.to_le_bytes().into_iter().enumerate() {
+                assert!((1..=127).contains(&magnitude));
+                let sign = if signs & (1 << i) == 0 { 1 } else { -1 };
+                assert_eq!(packed.to_le_bytes()[i] as i8, sign * magnitude as i8);
+            }
+        }
+    }
+}
+
+/// Warm-cache microbenchmark, not end-to-end token throughput. Time a batch of
+/// serialized dispatches per submission to amortize the CPU/GPU round trip.
+#[test]
+#[ignore = "manual Flint M=1 Metal benchmark"]
+fn bench_flint_iq_decode() {
+    let gpu = Gpu::new().unwrap();
+    let tab = buf_u32(&gpu, &kernels::tables_u32());
+    let ids = buf_u32(&gpu, &[5, 2, 0, 4, 1, 3]);
+    let rw = buf_f32(&gpu, &[0.3; 6]);
+    const REPS: usize = 64;
+    for (fmt, canon) in [
+        (MISC_IQ2_XS, Canonical::Iq2Xs),
+        (MISC_IQ2_S, Canonical::Iq2S),
+        (MISC_IQ3_XXS, Canonical::Iq3Xxs),
+        (MISC_IQ2_XXS, Canonical::Iq2Xxs),
+    ] {
+        for (rows, k) in [(512usize, 2048usize), (2048, 512)] {
+            let down = k == 512;
+            let blocks = k / 256;
+            let mut raw = det_bytes(6 * rows * blocks * canon.block_bytes() as usize, 42);
+            for block in raw.chunks_exact_mut(canon.block_bytes() as usize) {
+                block[..2].copy_from_slice(&0x1800u16.to_le_bytes());
+            }
+            let (codes, params) = split_streams(canon, &raw);
+            let upload = |data: &[u8]| {
+                let b = gpu.alloc(data.len() as u64).unwrap();
+                gpu.write_buf(&b, data).unwrap();
+                b
+            };
+            let bc = upload(&codes);
+            let bp = upload(&params);
+            let act = upload(&det_bytes(k * 6, 123));
+            let sa = buf_f32(&gpu, &vec![0.01; k * 6 / 32]);
+            let out = gpu.alloc((6 * rows * 4) as u64).unwrap();
+            let pipe = pipe_id_misc_m_tab(&gpu, fmt, 1, &bc, &bp, &act, &sa, &ids, &rw, &out, &tab).unwrap();
+            let pc = PcIdMisc {
+                n_rows: rows as u32,
+                n_blocks: blocks as u32,
+                act_stride_u32: if down { k as u32 / 4 } else { 0 },
+                sa_stride: if down { k as u32 / 32 } else { 0 },
+                apply_rw: down as u32,
+            };
+            let items: Vec<_> = (0..REPS).map(|_| {
+                Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), rows as u32 / 8, 6, true)
+            }).collect();
+            let cmd = gpu.record_items(&items).unwrap();
+            for _ in 0..4 { gpu.submit_recorded(&cmd).unwrap(); }
+            let mut samples = [0.0; 21];
+            for s in &mut samples { *s = gpu.submit_recorded(&cmd).unwrap() * 1e6 / REPS as f64; }
+            samples.sort_by(f64::total_cmp);
+            println!("{canon:?} rows={rows} K={k}: {:.2} us/dispatch", samples[10]);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn flint_specialized_decode_matches_cpu() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    let tab = buf_u32(&gpu, &kernels::tables_u32());
+    let rows = 80usize;
+    let upload = |data: &[u8]| {
+        let b = gpu.alloc(data.len() as u64).unwrap();
+        gpu.write_buf(&b, data).unwrap();
+        b
+    };
+    for (canon, k) in [
+        (Canonical::Iq2Xxs, 512usize), (Canonical::Iq2Xxs, 2048),
+        (Canonical::Q4K, 1024), (Canonical::Q4K, 2048), (Canonical::Q4K, 4096),
+    ] {
+        let expert = canon == Canonical::Iq2Xxs;
+        let down = k == 512;
+        let slots = if expert { 6 } else { 1 };
+        let nb = k / 256;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(slots * rows * nb * bb, 42);
+        for block in raw.chunks_exact_mut(bb) {
+            sanitize_halves(&mut block[..if expert { 2 } else { 4 }]);
+        }
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = upload(&codes);
+        let bp = upload(&params);
+        let x: Vec<_> = (0..k * if down { slots } else { 1 })
+            .map(|i| (i as f32 * 0.09).sin()).collect();
+        let (q, scales) = pack_q8(&x);
+        let bq = upload(bytemuck::cast_slice(&q));
+        let bs = buf_f32(&gpu, &scales);
+        let ids = [5, 2, 4, 0, 1, 3];
+        let rw = [0.2, 0.3, 0.1, 0.4, 0.7, 0.9];
+        let bid = buf_u32(&gpu, &ids);
+        let brw = buf_f32(&gpu, &rw);
+        let out = buf_f32(&gpu, &vec![f32::NAN; rows * slots]);
+        let (pipe, gx, push) = if expert {
+            let pc = PcIdMisc {
+                n_rows: rows as u32, n_blocks: nb as u32,
+                act_stride_u32: if down { k as u32 / 4 } else { 0 },
+                sa_stride: if down { k as u32 / 32 } else { 0 }, apply_rw: down as u32,
+            };
+            let (p, gx) = kernels::flint::pipe_flint_iq2xxs(
+                &gpu, &pc, [&bc, &bp, &bq, &bs, &bid, &brw, &out, &tab],
+            ).unwrap();
+            (p, gx, bytemuck::bytes_of(&pc).to_vec())
+        } else {
+            let pc = kernels::PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+            let (p, gx) = kernels::flint::pipe_flint_q4k(&gpu, &pc, [&bc, &bp, &bq, &bs, &out]).unwrap();
+            (p, gx, bytemuck::bytes_of(&pc).to_vec())
+        };
+        gpu.run_items(&[Item::Dispatch2(&pipe, &push, gx, slots as u32, true)], 1).unwrap();
+        let got = read_f32(&gpu, &out, rows * slots);
+        for slot in 0..slots {
+            let eid = if expert { ids[slot] as usize } else { 0 };
+            let a = if down { slot * k } else { 0 };
+            let want = gemv_ref(canon, codes.chunks_exact(codes.len()/slots).nth(eid).unwrap(),
+                params.chunks_exact(params.len()/slots).nth(eid).unwrap(), rows as u64, k as u64, &x[a..a+k]);
+            let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            for (r, value) in want.into_iter().enumerate() {
+                let expected = if down { value * rw[slot] } else { value };
+                assert!((got[slot*rows+r] - expected).abs() < scale * 1e-4, "{canon:?} K={k} slot={slot} row={r}");
+            }
+        }
+    }
+}
+
+#[test]
 fn gemv_id_misc_all_formats_match_cpu_ref() {
     let Some(gpu) = try_vk_gpu() else { return };
     let btab = buf_u32(&gpu, &kernels::tables_u32());
@@ -123,7 +263,14 @@ fn gemv_id_misc_all_formats_match_cpu_ref() {
             let bb = canon.block_bytes() as usize;
             let nb = k / be;
             let mut raw = det_bytes(n_exp * rows * nb * bb, 0xCAFE + fmt_id as u64 * 17 + k as u64);
-            sanitize_halves(&mut raw);
+            if matches!(canon, Canonical::Iq2Xs | Canonical::Iq2S | Canonical::Iq2Xxs | Canonical::Iq3Xxs) {
+                // Only d is a half. Keep all bits of the random indices and signs.
+                for block in raw.chunks_exact_mut(bb) {
+                    sanitize_halves(&mut block[..2]);
+                }
+            } else {
+                sanitize_halves(&mut raw);
+            }
             let (codes, params) = split_streams(canon, &raw);
             let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.09).sin()).collect();
             let (q8, sa) = pack_q8(&x);
@@ -167,6 +314,7 @@ fn gemv_id_misc_all_formats_match_cpu_ref() {
                 );
                 for v in &mut want { *v *= rw[slot]; }
                 let label = format!("{canon:?} K={k} slot={slot}");
+                assert!(got.iter().chain(&want).all(|v| v.is_finite()), "nonfinite {label}");
                 let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
                 let worst = got[slot * rows..(slot + 1) * rows]
                     .iter()

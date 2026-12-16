@@ -331,6 +331,16 @@ static void flush_residency_locked(LmtlDevice* dev) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return;
     }
+    // A synchronous wait skips the listener queue and its extra wakeup for
+    // long decode steps. Fall back to the listener for very long submissions.
+    static const bool direct_wait = [] {
+        const char* value = std::getenv("LUNATIC_MTL_DIRECT_WAIT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (direct_wait && [dev->shared_event waitUntilSignaledValue:target timeoutMS:1000]) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     [dev->shared_event notifyListener:dev->event_listener
                               atValue:target

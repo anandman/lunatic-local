@@ -777,6 +777,8 @@ The [Flint M4 recipe](recipes/flint-v1.1/flint-v1.1-m4-16gb.md) combines an `i1-
 
 The base alone reached 53.7 tok/s at 128 / 64 but produced repetitive text. The mixed model answered a factual HTTP smoke test correctly. Batched prefill and sequential decode matched **12 of 16** greedy tokens on the 64-token parity test, so the paths are not bit-identical.
 
+An optional [Q4_K speed profile](recipes/flint-v1.1/flint-v1.1-m4-16gb.md#experimental-60-toks-profile-metal-4-short-contexts) reached **59.92 tok/s** median wall-clock decode at pp128/tg64 without speculation. It requantizes the dense weights and uses F16 KV. Its pp64 prefill-vs-step agreement was lower (2/16).
+
 ### Qwen4 & Swift-Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B` & `Swift-Qwen4-35B-A3B-GSQ-RCO`) Apple Silicon Metal 4 & UMA Architecture
 
 ```bash

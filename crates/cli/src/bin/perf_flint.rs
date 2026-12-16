@@ -516,18 +516,25 @@ fn main() -> Result<()> {
         let _ = fl.generate_stream(&gpu, &ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
         fl.reset_state();
         let mut out_ids = Vec::new();
+        // Metal 3 reports GPU timestamps, while Metal 4 includes the event wait.
+        // Time first-to-last token delivery separately for comparable throughput.
+        let mut first = None;
+        let mut wall_s = 0.0;
         let (pf_s, dec_s, emitted) = fl.generate_stream(&gpu, &ids, iters, None, &mut |t| {
+            let now = Instant::now();
+            wall_s = now.duration_since(*first.get_or_insert(now)).as_secs_f64();
             out_ids.push(t);
             true
         })?;
         println!(
-            "Flint Metal/Vulkan: pp{} -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | text={:?}",
+            "Flint Metal/Vulkan: pp{} -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | wall={:.2} t/s | text={:?}",
             ids.len(),
             ids.len() as f64 / pf_s.max(1e-9),
             pf_s * 1e3,
-            iters,
+            emitted,
             emitted.saturating_sub(1) as f64 / dec_s.max(1e-9),
             dec_s * 1e3 / emitted.saturating_sub(1).max(1) as f64,
+            emitted.saturating_sub(1) as f64 / wall_s.max(1e-9),
             tok.decode(&out_ids)
         );
         return Ok(());

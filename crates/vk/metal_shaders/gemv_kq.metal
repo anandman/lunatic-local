@@ -21,6 +21,9 @@ using namespace metal;
 #ifndef SPEC_4
 #define SPEC_4 0u
 #endif
+#ifndef SPEC_5
+#define SPEC_5 0u
+#endif
 
 constexpr constant uint FORMAT = SPEC_0;
 constexpr constant uint CB     = SPEC_1;
@@ -76,7 +79,7 @@ kernel void main0(
 ) {
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
-    constexpr uint SH_SB     = (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
+    constexpr uint SH_SB     = SPEC_5 ? SPEC_5 * 8u : (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
     constexpr uint TILE_K    = (M == 1u) ? 16u : ((M <= 4u) ? 8u : ((M <= 8u) ? 4u : 2u));
     threadgroup half2 sh_af[SH_SB * SB_STRIDE];
     threadgroup float sh_sa[SH_SB];
@@ -94,8 +97,9 @@ kernel void main0(
     if (!row_valid) return;
 #endif
 
-    uint AB  = pc.n_blocks * 64u;
-    uint ABs = pc.n_blocks * 8u;
+    uint nb = SPEC_5 ? SPEC_5 : pc.n_blocks;
+    uint AB  = nb * 64u;
+    uint ABs = nb * 8u;
     float acc[M];
     #pragma unroll
     for (uint m0 = 0u; m0 < M; ++m0) acc[m0] = 0.0f;
@@ -106,8 +110,8 @@ kernel void main0(
     #if SPEC_0 == 5u
     uint pair  = sub16 >> 2u;
     uint qlane = sub16 & 3u;
-    uint cbase_u32 = row * pc.n_blocks * 32u;
-    uint pbase_u32 = row * pc.n_blocks * 4u;
+    uint cbase_u32 = row * nb * 32u;
+    uint pbase_u32 = row * nb * 4u;
     #elif SPEC_0 == 6u
     uint pair  = sub16 >> 2u;
     uint qlane = sub16 & 3u;
@@ -121,8 +125,8 @@ kernel void main0(
     uint pbase     = row * pc.n_blocks * PB;
     #endif
 
-    for (uint k_tile = 0u; k_tile < pc.n_blocks; k_tile += TILE_K) {
-        uint tile_blks   = min(TILE_K, pc.n_blocks - k_tile);
+    for (uint k_tile = 0u; k_tile < nb; k_tile += TILE_K) {
+        uint tile_blks   = min(TILE_K, nb - k_tile);
         uint words_per_m = tile_blks * 64u;
         #pragma unroll
         for (uint m_i = 0u; m_i < M; ++m_i) {
@@ -254,7 +258,7 @@ kernel void main0(
                 }
             }
         }
-        if (k_tile + TILE_K < pc.n_blocks) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (k_tile + TILE_K < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (!row_valid) return;
 #else

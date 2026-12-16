@@ -179,8 +179,15 @@ impl FlDenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
+                #[cfg(target_os = "macos")]
+                if self.canon == Canonical::Q4K && matches!(self.k, 1024 | 2048 | 4096) {
+                    let (p, gx) = pipe_flint_q4k(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1));
+                }
+                let p = pipe_kq_contig_m(gpu, self.canon, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
             Canonical::F16 | Canonical::Bf16 if x_f32 != i_dummy => {
@@ -322,19 +329,6 @@ impl FlExpsW {
                 } else {
                     self.k / other.block_elems() as u32
                 };
-                let p = pipe_id_misc_m_tab(
-                    gpu,
-                    fmt,
-                    1,
-                    &keep[self.ci],
-                    &keep[self.pi],
-                    &keep[q8],
-                    &keep[sa],
-                    &keep[ids],
-                    &keep[rw],
-                    &keep[out],
-                    &keep[i_tab],
-                )?;
                 let pc = PcIdMisc {
                     n_rows: self.rows,
                     n_blocks: nb,
@@ -342,6 +336,18 @@ impl FlExpsW {
                     sa_stride: if apply_rw != 0 { self.k / 32 } else { 0 },
                     apply_rw,
                 };
+                #[cfg(target_os = "macos")]
+                if other == Canonical::Iq2Xxs && matches!(nb, 2 | 8) {
+                    let (p, gx) = pipe_flint_iq2xxs(gpu, &pc, [
+                        &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                        &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                    ])?;
+                    return Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, k_exp));
+                }
+                let p = pipe_id_misc_m_tab(
+                    gpu, fmt, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa],
+                    &keep[ids], &keep[rw], &keep[out], &keep[i_tab],
+                )?;
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), k_exp))
             }
             other => bail!("FlExpsW unsupported quant {other:?}"),
@@ -639,7 +645,8 @@ impl FlintGpu {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(8)
-            .clamp(1, 16);
+            // flint_attn.metal's partial reducer has eight entries per head.
+            .clamp(1, if cfg!(target_os = "macos") { 8 } else { 16 });
         let i_part_o = alloc_f32(&mut keep, gpu, max_sk * nh * hd)?;
         let i_part_ml = alloc_f32(&mut keep, gpu, max_sk * nh * 2)?;
         let i_attn_q8 = alloc_bytes(&mut keep, gpu, (nh * hd) as u64)?;
