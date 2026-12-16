@@ -38,6 +38,23 @@ fn alloc_f32(keep: &mut Vec<Buf>, gpu: &Gpu, elems: usize) -> Result<usize> {
     alloc_bytes(keep, gpu, (elems.max(1) * 4) as u64)
 }
 
+// Both Metal and Vulkan write four full F32 rows to binding 2 even when
+// downstream verification consumes only the quantized outputs.
+fn check_burst_norm_output(bytes: u64, n_embd: u32) -> Result<()> {
+    let required = 4 * u64::from(n_embd) * std::mem::size_of::<f32>() as u64;
+    if bytes < required {
+        bail!("Qwen3.5/3.6 burst RMSNorm output has {bytes} bytes, needs {required}");
+    }
+    Ok(())
+}
+
+#[test]
+fn burst_norm_rejects_dummy_and_short_outputs() {
+    assert!(check_burst_norm_output(64, 2048).is_err());
+    assert!(check_burst_norm_output(32768 - 4, 2048).is_err());
+    assert!(check_burst_norm_output(32768, 2048).is_ok());
+}
+
 fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
     let idx = alloc_f32(keep, gpu, data.len())?;
     gpu.write_buf(&keep[idx], bytemuck::cast_slice(data))?;
@@ -988,6 +1005,7 @@ impl Qwen35Gpu {
         // Optional Q6KP M=4 burst-verification scratch & backup state (for lossless SuffixDrafter wide verify W<=16!)
         let can_burst_ver = q6kp_lo2_u32.is_some() && gpu.coopmat.supported && (is_moe || e < 4096);
         let i_ver_h4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 * e } else { 4 })?;
+        let i_ver_hn4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 * e } else { 4 })?;
         let i_ver_q8_4 = alloc_bytes(&mut keep, gpu, if can_burst_ver { (4 * e) as u64 } else { 4 })?;
         let i_ver_sa_4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 * (e / 32) } else { 4 })?;
         let i_ver_xm4 = alloc_f32(&mut keep, gpu, if can_burst_ver { 4 * (e / 16) * 4 } else { 4 })?;
@@ -1306,7 +1324,9 @@ impl Qwen35Gpu {
             let d = &keep[i_dummy];
             let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
             let pcb = bytemuck::bytes_of(&pc).to_vec();
-            let p_on4 = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 4, &keep[i_ver_h4], &keep[i_output_norm], d, &keep[i_ver_q8_4], &keep[i_ver_sa_4], d)?);
+            let norm_out = &keep[i_ver_hn4];
+            check_burst_norm_output(norm_out.size, pc.k)?;
+            let p_on4 = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 4, &keep[i_ver_h4], &keep[i_output_norm], norm_out, &keep[i_ver_q8_4], &keep[i_ver_sa_4], d)?);
             let (c, p, q8, sa, xm, up, met, am) = (
                 &keep[w_lm_head.ci], &keep[w_lm_head.pi], &keep[i_ver_q8_4], &keep[i_ver_sa_4],
                 &keep[i_ver_xm4], &keep[i_ver_up4], &keep[i_ver_met4], &keep[i_ver_am4],
