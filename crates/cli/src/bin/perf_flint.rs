@@ -515,6 +515,11 @@ fn main() -> Result<()> {
         fl.reset_state();
         let _ = fl.generate_stream(&gpu, &ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
         fl.reset_state();
+        let prediction = flag_s("--prediction-file").map(|path| -> Result<_> {
+            let text = std::fs::read_to_string(&path).context("read prediction file")?;
+            Ok(tok.encode(&text)?)
+        }).transpose()?;
+        fl.set_prediction_tokens(prediction.as_deref());
         let mut out_ids = Vec::new();
         // Metal 3 reports GPU timestamps, while Metal 4 includes the event wait.
         // Time first-to-last token delivery separately for comparable throughput.
@@ -526,6 +531,12 @@ fn main() -> Result<()> {
             out_ids.push(t);
             true
         })?;
+        let spec = fl.last_spec;
+        if has("--spec-stats") || has("--spec-check") {
+            println!("spec: passes={} accepted={}/{} ({:.1}%) widest={}",
+                spec.passes, spec.accepted, spec.drafted,
+                100.0 * spec.accepted as f64 / spec.drafted.max(1) as f64, spec.widest);
+        }
         println!(
             "Flint Metal/Vulkan: pp{} -> pf={:.1} t/s ({:.1} ms) | tg{}={:.2} t/s ({:.2} ms/tok) | wall={:.2} t/s | text={:?}",
             ids.len(),
@@ -537,6 +548,39 @@ fn main() -> Result<()> {
             emitted.saturating_sub(1) as f64 / wall_s.max(1e-9),
             tok.decode(&out_ids)
         );
+        if has("--spec-check") {
+            anyhow::ensure!(spec.accepted > 0, "no accepted drafts to check");
+            // Same prefill as generate_stream, but no drafting during reference decode.
+            fl.reset_state();
+            let mut next = if ids.len() >= 8 && std::env::var_os("FLINT_NO_PREFILL").is_none() {
+                fl.prefill_fast(&gpu, &ids)?.0
+            } else {
+                let mut next = 0;
+                for (i, &t) in ids.iter().enumerate() { next = fl.step(&gpu, t, i as u32)?.0; }
+                next
+            };
+            for (i, &t) in out_ids.iter().enumerate() {
+                anyhow::ensure!(t == next, "spec divergence at token {i}: got {t}, scalar {next}");
+                if i + 1 < emitted { next = fl.step(&gpu, t, (ids.len() + i) as u32)?.0; }
+            }
+            println!("spec vs scalar: {emitted}/{emitted} exact");
+
+            // Stop the sink during an edit and check that the next request can
+            // restore only the consumed inputs, not the uncommitted draft tail.
+            let stop = emitted.min(40);
+            if ids.len() + stop > 16 {
+                fl.reset_state();
+                fl.set_prediction_tokens(prediction.as_deref());
+                let mut replay = ids.clone();
+                fl.generate_stream(&gpu, &ids, iters, None, &mut |t| {
+                    replay.push(t);
+                    replay.len() < ids.len() + stop
+                })?;
+                let hit = fl.restore_prefix_or_reset(&gpu, &replay)?;
+                anyhow::ensure!(hit + 1 == replay.len(), "unexpected cached prefix: {hit} of {}", replay.len());
+                println!("early-stop prefix: {hit} tokens restored");
+            }
+        }
         return Ok(());
     }
 

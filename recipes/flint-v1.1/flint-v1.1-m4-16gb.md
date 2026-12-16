@@ -88,6 +88,72 @@ weights and KV settings. The original overlay still matched 12/16. These are
 separate greedy continuations, so one differing token can change the rest.
 Use the original profile if prefill consistency is important.
 
+## Wide speculative decoding for code edits
+
+Start with the **Q4_K profile above**, including its environment variables, then
+set `LUNATIC_SUFFIX=1` and `FLINT_SPEC_WINDOW=256` **before loading**. The
+window defaults to 32 and is capped at 256 or the prefill capacity, whichever
+is smaller. The wide path uses CPU token matching and a single causal GPU
+verification pass per burst. No second model is needed. It is greedy-only:
+use `temperature: 0` for HTTP requests. Supply the original file as OpenAI
+`"prediction": {"type":"content", "content":"..."}` for edits, or rely on
+matching against the prompt and recent output.
+
+The verifier reuses FFN scratch. A 256-token window needs about 147 MiB of
+logits space in total for this vocabulary, versus 18 MiB at 32 tokens. Wider
+bursts can add noticeable pauses to streaming. Matches that fail early cause
+a cooldown and a smaller retry. Novel text generally stays near plain decode
+speed; incorrect drafts can still be slower. Batched and scalar arithmetic can
+differ: verify parity on your workload rather than assuming identical output.
+
+Reproduce the single-function rename benchmark from the repository root:
+
+```sh
+export LUNATIC_SUFFIX=1 FLINT_SPEC_WINDOW=256
+work=$(mktemp -d)
+python3 - "$work" <<'PY'
+import sys
+from pathlib import Path
+work = Path(sys.argv[1])
+script = Path('scripts/flint_dense_overlay.py').read_text()
+src = script[script.index('def plan(header):'):script.index('def load_group')]
+(work / 'original.py').write_text(src)
+(work / 'prompt').write_text(
+    '<|user|>Return the following Python code verbatim except rename the function '
+    'plan to build_plan. Output only the complete updated code.\n```python\n'
+    + src + '```<|assistant|><think></think>\n```python\n')
+PY
+target/release/perf_flint --model "$base" --ctx 2048 --iters 384 \
+  --prompt "$(cat "$work/prompt")" --prediction-file "$work/original.py" --spec-check
+```
+
+`--spec-check` compares token IDs against scalar decode with the same prefill,
+then checks prefix restoration after stopping the output sink early. Use
+`--spec-stats` instead for timing without the reference runs. Omit
+`--prediction-file` to measure prompt lookup alone. Set `LUNATIC_SUFFIX=0`
+for the scalar baseline. The harness uses a fixed output count, not chat stops.
+
+| 412-token prompt, 384 output tokens | Wall decode tok/s | Accepted / drafted |
+|---|---:|---:|
+| Scalar, no speculation | 57.05 | — |
+| Previous 32-token prompt lookup | 111.70 | — |
+| Adaptive, prompt only | 202.99 | 358 / 361 |
+| Adaptive, original file as prediction | 241.59 | 367 / 368 |
+
+Both adaptive runs matched all 384 scalar token IDs and restored the expected
+451-token prefix after stopping at output token 40. Timings exclude prompt
+prefill (~1.53 s). This is a high-reuse edit, not a general chat benchmark.
+A deliberately incorrect prediction (`tensors = [999, 555, 888, 42]` and
+`pos += 33` instead of `tensors = []` and `pos += 12`) yielded 147.15 tok/s,
+accepted 345/573 proposals and also matched the scalar output. The fresh
+sum-of-squares prompt above had no verified bursts and ran at 60.15 tok/s.
+
+The HTTP chat template differs from the benchmark's forced assistant prefix.
+Using the same user message and original file with `temperature: 0` and
+`max_tokens: 1536`, the server returned the renamed code in 17.34 s (1,358
+completion tokens including thinking, 78.3 tok/s including prefill). Allow
+room for reasoning even when requesting a code-only reply.
+
 ## Packed-sign decode microbenchmark
 
 The Metal single-token `gemv_id_misc` kernel applies signs to four packed bytes

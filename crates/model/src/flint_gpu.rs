@@ -413,7 +413,8 @@ struct FlPrefill {
     n_kv: u32,
     hd: u32,
     attn_bq: u32,
-    // Burst speculative verification head (`w <= 16` -> `[w]` greedy argmax tokens in 1 WMMA pass!)
+    // One greedy argmax per verifier input, in 32-row LM-head tiles.
+    ver_cap: usize,
     ver_norm_pi: usize,
     ver_out_pi: usize,
     ver_am_pi: usize,
@@ -433,7 +434,17 @@ struct FlPrefixSlot {
     i_swa_kv_copy: usize,
 }
 
+/// Greedy prompt-lookup statistics for the last generate_stream request.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct FlintSpecStats {
+    pub passes: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+    pub widest: usize,
+}
+
 pub struct FlintGpu {
+    pub last_spec: FlintSpecStats,
     pub cfg: FlintConfig,
     pub ctx: u32,
     pub kv_q8: bool,
@@ -827,6 +838,7 @@ impl FlintGpu {
             ctx: ctx_aligned,
             kv_q8,
             last_prefix_hit: 0,
+            last_spec: FlintSpecStats::default(),
             pipes,
             keep,
             steps_m1,
@@ -897,8 +909,13 @@ impl FlintGpu {
         let i_pf_v = alloc_f32(&mut bufs, gpu, n_cap * (nkv * hd).max(n_ff_sh))?;
         let i_pf_sub = alloc_f32(&mut bufs, gpu, n_cap * e)?; // attn_out / dense_down / sh_down
         // Unioned scratch:
-        // big0: dense gate [n_cap, 6144] f32 | exp_down_f16 [n_cap*6, 2048] f16
-        let i_big0 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * e / 2))?;
+        // The last FFN finishes before the verification head. Reuse its scratch
+        // rather than pinning a separate [window, vocab] logits allocation.
+        let ver_cap = std::env::var("FLINT_SPEC_WINDOW").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32).clamp(32, 256).min(n_cap);
+        let ffn_words = (n_cap * n_ff).max(n_cap * k_exp * e / 2);
+        let i_big0 = alloc_f32(&mut bufs, gpu, ffn_words.max(ver_cap * vocab))?;
         // big1: dense up [n_cap, 6144] f32 | moe_gate_f16 [n_cap*6, 512] f16
         let i_big1 = alloc_f32(&mut bufs, gpu, (n_cap * n_ff).max(n_cap * k_exp * n_ff_exp / 2))?;
         // med0: attn_f16 [n_cap, 4096] f16 | dense_mid_f16 [n_cap, 6144] f16 | moe_mid_f16 [n_cap*6, 512] f16
@@ -1037,9 +1054,9 @@ impl FlintGpu {
         let p_cp = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_COPY_LAST, kv_q8, &bufs[i_pf_h], &keep[i_h_m1], d, d, d, d, d, d)?);
         steps.push(FlPfStep::CopyLast { pi: p_cp, n_embd: e as u32, bar: true });
 
-        // Burst speculative verification head (`w <= 32` -> final RMSNorm_F16 + XMX/WMMA lm_head + multi-row argmax)
-        let i_ver_logits = alloc_f32(&mut bufs, gpu, 32 * vocab)?;
-        let i_ver_argmax = alloc_f32(&mut bufs, gpu, 32)?;
+        // Burst verification head: final RMSNorm_F16 + tiled LM head + multi-row argmax.
+        let i_ver_logits = i_big0;
+        let i_ver_argmax = alloc_f32(&mut bufs, gpu, ver_cap)?;
         let ver_norm_pi = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_F16, kv_q8, &bufs[i_pf_h], &keep[i_out_norm], &bufs[i_pf_xn_f16], d, d, d, d, d)?);
         let ver_out_ws = if w_out.canon == Canonical::Nvfp4 { &keep[w_out.i_ws] } else { &keep[i_tab] };
         let ver_out_pi = push_pipe(&mut pipes, pipe_q4_mm_acc(gpu, w_out.mm_fmt()?, true, 0, 128, 32, false, &keep[w_out.ci], &keep[w_out.pi], &bufs[i_pf_xn_f16], &bufs[i_ver_logits], ver_out_ws, d)?);
@@ -1065,6 +1082,7 @@ impl FlintGpu {
             n_kv: nkv as u32,
             hd: hd as u32,
             attn_bq,
+            ver_cap,
             ver_norm_pi,
             ver_out_pi,
             ver_am_pi,
@@ -1332,6 +1350,7 @@ impl FlintGpu {
 
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
+        self.last_spec = FlintSpecStats::default();
         let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
         let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
@@ -1339,19 +1358,27 @@ impl FlintGpu {
             let mut suffix = SuffixDrafter::new(&self.tok_hist)
                 .with_prediction(pred_tokens.as_deref())
                 .with_shadow_views(&shadow_views);
+            let cap = self.prefill.as_ref().unwrap().ver_cap;
+            // A Metal MoE pass costs several scalar steps even for tiny drafts.
+            // Probe prompt matches before going wide. Explicit predictions are
+            // already a strong hint; back off either source on a bad guess.
+            let wide = cap > 32;
+            let min_width = if wide { 32 } else { 5 };
+            let mut window = if pred_tokens.is_some() { cap } else { cap.min(64) };
+            let mut retry_at = 0;
             let mut cur_tok = next_tok;
             while emitted < max_new {
                 emitted += 1;
                 if !sink(cur_tok) || emitted >= max_new || pos >= self.ctx {
                     break;
                 }
-                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(32);
-                let (burst, confident) = if rem_budget >= 5 {
-                    suffix.propose(cur_tok, rem_budget)
+                let rem_budget = (max_new - emitted).min((self.ctx - pos) as usize).min(window);
+                let (burst, confident) = if rem_budget >= min_width && emitted >= retry_at {
+                    suffix.propose_with_min_match(cur_tok, rem_budget, if wide { 16 } else { 8 })
                 } else {
                     (Vec::new(), false)
                 };
-                if confident && burst.len() >= 5 {
+                if confident && burst.len() >= min_width {
                     let prop_w = burst.len();
                     let (ver_toks, secs) = self.verify_burst(gpu, &burst, pos)?;
                     dec_gpu_secs += secs;
@@ -1361,8 +1388,23 @@ impl FlintGpu {
                     }
                     let bonus = ver_toks[n_acc];
                     suffix.on_verified(n_acc, bonus);
+                    if wide {
+                        if n_acc < 12 {
+                            retry_at = emitted + n_acc + 16;
+                            window = 32;
+                        } else if n_acc + 1 == prop_w {
+                            window = cap;
+                        } else {
+                            window = cap.min(64);
+                        }
+                    }
+                    self.last_spec.passes += 1;
+                    self.last_spec.drafted += prop_w - 1;
+                    self.last_spec.widest = self.last_spec.widest.max(prop_w);
+                    let start = pos as usize;
                     let mut stopped = false;
                     for &t in &burst[1..=n_acc] {
+                        self.last_spec.accepted += 1;
                         suffix.push(cur_tok);
                         pos += 1;
                         cur_tok = t;
@@ -1372,13 +1414,17 @@ impl FlintGpu {
                             break;
                         }
                     }
-                    if stopped {
-                        break;
+                    if !stopped {
+                        suffix.push(cur_tok);
+                        pos += 1;
                     }
-                    suffix.push(cur_tok);
-                    pos += 1;
-                    self.tok_hist.truncate(pos as usize);
-                    self.gpu_kv_tokens.truncate(pos as usize);
+                    // The verifier wrote the whole draft. Publish only consumed
+                    // inputs, even when the sink stopped mid-burst. As in step(),
+                    // the last emitted token is not yet part of the cached prefix.
+                    let committed = &burst[..pos as usize - start];
+                    self.tok_hist.extend_from_slice(committed);
+                    self.record_kv_written(start, committed);
+                    if stopped { break; }
                     cur_tok = bonus;
                 } else {
                     let (arg, secs) = self.step(gpu, cur_tok, pos)?;
@@ -1410,9 +1456,13 @@ impl FlintGpu {
         Ok((prefill_secs, dec_gpu_secs, emitted))
     }
 
-    /// Verify a burst of `w` (`2..=32`) tokens at `pos` in ONE XMX/WMMA pass, returning `[w]` greedy argmax predictions.
+    /// Verify the draft in one causal pass. The caller commits the accepted prefix.
     fn verify_burst(&mut self, gpu: &Gpu, toks: &[u32], pos: u32) -> Result<(Vec<u32>, f64)> {
         let w = toks.len();
+        let cap = self.prefill.as_ref().context("prefill required for verify_burst")?.ver_cap;
+        if w == 0 || w > cap || w > self.ctx.saturating_sub(pos) as usize {
+            bail!("invalid Flint verification width {w} at position {pos}");
+        }
         let e = self.cfg.n_embd as usize;
         let mut h_in = vec![0.0f32; w * e];
         for (mi, &tok) in toks.iter().enumerate() {
@@ -1425,11 +1475,6 @@ impl FlintGpu {
         let secs = pf.run_verify(gpu, w)?;
         let mut out_toks = vec![0u32; w];
         gpu.read_buf(&pf.bufs[pf.i_ver_argmax], bytemuck::cast_slice_mut(&mut out_toks))?;
-        if self.tok_hist.len() < pos as usize + w {
-            self.tok_hist.resize(pos as usize + w, 0);
-        }
-        self.tok_hist[pos as usize..pos as usize + w].copy_from_slice(toks);
-        self.record_kv_written(pos as usize, toks);
         Ok((out_toks, secs))
     }
 
@@ -1603,6 +1648,13 @@ impl FlPrefill {
 
     fn run_verify(&mut self, gpu: &Gpu, w: usize) -> Result<f64> {
         if !self.ver_cmds.contains_key(&w) {
+            // A recorded graph contains every layer. Bound the cache for requests
+            // with many different partial tails; prefer keeping full windows.
+            if self.ver_cmds.len() >= 8 {
+                if let Some(key) = self.ver_cmds.keys().copied().find(|&k| k != self.ver_cap && k != 32) {
+                    self.ver_cmds.remove(&key);
+                }
+            }
             let (mut pushes, mut meta) = self.build_dispatches(w);
             // Replace CopyLast with multi-row RMSNorm_F16 -> WMMA lm_head -> multi-row argmax!
             pushes.pop();
@@ -1612,7 +1664,7 @@ impl FlPrefill {
             meta.push((self.ver_norm_pi, 1, w32, 1, true, "ver_norm"));
             let pc_lm = PcQ4Mm { m: self.ver_vocab, n: w32, k: self.ver_embd, split_k: 1, hc: 1 };
             pushes.push(bytemuck::bytes_of(&pc_lm).to_vec());
-            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), 1, 1, true, "ver_lm"));
+            meta.push((self.ver_out_pi, self.ver_vocab.div_ceil(128), w32.div_ceil(32), 1, true, "ver_lm"));
             pushes.push(q4_op_push(FL_OP_ARGMAX_ROWS, self.ver_vocab, 0, 0, 0, 0, 0.0, 0.0));
             meta.push((self.ver_am_pi, 1, w32, 1, true, "ver_am"));
             let items: Vec<Item> = meta

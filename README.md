@@ -779,6 +779,8 @@ The base alone reached 53.7 tok/s at 128 / 64 but produced repetitive text. The 
 
 An optional [Q4_K speed profile](recipes/flint-v1.1/flint-v1.1-m4-16gb.md#experimental-60-toks-profile-metal-4-short-contexts) reached **59.92 tok/s** median wall-clock decode at pp128/tg64 without speculation. It requantizes the dense weights and uses F16 KV. Its pp64 prefill-vs-step agreement was lower (2/16).
 
+For a [high-reuse function rename](recipes/flint-v1.1/flint-v1.1-m4-16gb.md#wide-speculative-decoding-for-code-edits), greedy Q4_K decode reached **203.0 tok/s** using the prompt alone and **241.6 tok/s** with the original file as `prediction`, versus 57.1 tok/s without speculation. Both matched all 384 scalar tokens in this test. These are decode rates, not general chat or end-to-end HTTP rates.
+
 ### Qwen4 & Swift-Qwen4 (`qwen4exp`, e.g. `Qwen4-35B-A3B` & `Swift-Qwen4-35B-A3B-GSQ-RCO`) Apple Silicon Metal 4 & UMA Architecture
 
 ```bash
