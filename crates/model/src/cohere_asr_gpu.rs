@@ -1,8 +1,7 @@
-//! Native Apple Silicon Metal 4 inference engine for Cohere Transcribe 2.0 (Nano 0.45B & Full 2.15B).
+//! Vulkan / Metal inference engine for Cohere Transcribe 2.0 (Nano 0.45B & Full 2.15B).
 //!
-//! - Reuses `qwen4_mm.metal` (`simdgroup_matrix` on M1–M4, Metal 4 NAX `matmul2d` on M5+) for all
-//!   Conformer encoder & cross-attention KV projections.
-//! - Reuses `gemv_q8.metal` (or F16 GEMV) for the 4L/8L autoregressive decoder.
+//! - Reuses `qwen4_mm` for Conformer encoder & cross-attention KV projections.
+//! - Uses Q8, low-bit or floating-point GEMV for the autoregressive decoder.
 //! - Runs the entire decoder step (embedding -> 4/8 layers -> final norm -> 16K LM head -> argmax ->
 //!   GPU state advance) in ONE static `RecordedCmd`.
 
@@ -18,18 +17,34 @@ use std::time::Instant;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 use crate::cohere_asr::{CohereAsrConfig, CohereAsrTokenizer};
+use crate::cohere_audio::{split_audio_chunks, MelFrontend, N_MELS, SAMPLE_RATE};
 pub use crate::cohere_asr::{
     quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows, quantize_q8_0_rows, CohereQuant, CohereTiming,
     WeightFmt,
 };
-use crate::cohere_audio::{split_audio_chunks, MelFrontend, N_MELS, SAMPLE_RATE};
 use crate::safetensors::Safetensors;
+use crate::asr_cache::Cache;
+use std::borrow::Cow;
+
+/// The ASR reductions and attention tiles use exactly 32 lanes. Do not
+/// silently fall back to a different wave size or incompatible GEMM tile.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn check_asr_device(gpu: &Gpu) -> Result<()> {
+    anyhow::ensure!(
+        gpu.has_ssc && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32
+            && (gpu.coopmat.f16_m, gpu.coopmat.f16_n, gpu.coopmat.f16_k) == (16, 16, 16),
+        "Vulkan ASR requires Wave32 and 16x16x16 FP16 cooperative matrices with FP32 accumulation (RDNA 3/3.5)"
+    );
+    Ok(())
+}
 
 const MAX_MEL_FRAMES: usize = 3600; // >35s @ 100 Hz
 const MAX_ENC_FRAMES: usize = 512;  // 35s @ 12.5 Hz = 438 <= 512
 const MAX_DEC_TOKENS: usize = 512;
 const DEC_BATCH_K: usize = 4;
 const PROMPT_LEN_FIXED: usize = 6;
+// Both kernels process 32 queries per group. RDNA uses two Wave32 WMMA tiles.
+const ATTN_WG: u32 = if cfg!(target_os = "macos") { 128 } else { 64 };
 
 impl WeightFmt {
     pub fn mm_fmt(self) -> u32 {
@@ -52,12 +67,18 @@ struct PcQ8Gemv {
     mode: u32,
 }
 
-struct EncW {
-    ci: usize,
-    pi: usize,
-    fmt: u32,
-    rows: u32,
-    k: u32,
+pub(crate) struct EncW {
+    pub ci: usize,
+    pub pi: usize,
+    pub fmt: u32,
+    pub rows: u32,
+    pub k: u32,
+}
+
+impl EncW {
+    fn decoder(self) -> DecW {
+        DecW { ci: self.ci, pi: self.pi, rows: self.rows, k: self.k }
+    }
 }
 
 struct EncLayerBufs {
@@ -176,7 +197,7 @@ pub struct CohereAsrGpu {
     i_prompt_buf: usize, // [16] u32
     i_out_toks: usize,   // [DEC_BATCH_K] u32
 
-    // Reusable Metal pipelines & recorded graphs
+    // Reusable GPU pipelines & recorded graphs
     _dec_pipes: Vec<Pipe>,
     enc_cmds: HashMap<(usize, usize), (RecordedCmd, Vec<Pipe>)>, // keyed by (mel_frames, t_enc)
     dec_batch_cmd: RecordedCmd,                                   // runs DEC_BATCH_K decode steps in 1 GPU submission!
@@ -195,63 +216,182 @@ fn upload_f32(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[f32]) -> Result<usize> {
     Ok(i)
 }
 
-fn upload_f16_bits(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[u16]) -> Result<usize> {
-    let i = alloc_bytes(keep, gpu, (data.len() * 2) as u64)?;
-    gpu.write_buf(&keep[i], bytemuck::cast_slice(data))?;
-    Ok(i)
+fn q41_scalar(src: &[f32], codes: &mut [u8], params: &mut [u16]) {
+    for ((x, c), p) in src.chunks_exact(32).zip(codes.chunks_exact_mut(16)).zip(params.chunks_exact_mut(2)) {
+        let min = x.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let d = f16::from_f32((max - min) * (1.0 / 15.0));
+        let m = f16::from_f32(min);
+        p.copy_from_slice(&[d.to_bits(), m.to_bits()]);
+        let inv = if d.to_f32() > 0.0 { 1.0 / d.to_f32() } else { 0.0 };
+        let q = |v: f32| ((v - m.to_f32()) * inv).round().clamp(0.0, 15.0) as u8;
+        for j in 0..16 { c[j] = q(x[j]) | (q(x[j + 16]) << 4); }
+    }
 }
 
-fn upload_enc_w(
-    keep: &mut Vec<Buf>,
-    gpu: &Gpu,
-    i_dummy: usize,
-    data_f32: &[f32],
-    rows: usize,
-    k: usize,
-    fmt: WeightFmt,
-) -> Result<EncW> {
-    match fmt {
-        WeightFmt::Q4_0 => {
-            let (codes, params) = quantize_q4_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q4_1 => {
-            let (codes, params) = quantize_q4_1_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q5_0 => {
-            let (codes, params) = quantize_q5_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q8_0 => {
-            let (codes, params) = quantize_q8_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(EncW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::F16 => {
-            let bits: Vec<u16> = data_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-            let ci = upload_f16_bits(keep, gpu, &bits)?;
-            Ok(EncW { ci, pi: i_dummy, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Bf16 => {
-            let bits: Vec<u16> = data_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
-            let ci = upload_f16_bits(keep, gpu, &bits)?;
-            Ok(EncW { ci, pi: i_dummy, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
+// Zen 5: load the two nibble planes as a pair of 16-lane vectors. Keep
+// the same half-rounded scale and minimum as the portable quantizer.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn q41_avx512(src: &[f32], codes: &mut [u8], params: &mut [u16], tile_k: usize) {
+    use std::arch::x86_64::*;
+    for (i, x) in src.chunks_exact(32).enumerate() {
+        let block = if tile_k == 0 { i } else {
+            let row = i / tile_k;
+            (row & !31) * tile_k + (i % tile_k) * 32 + row % 32
+        };
+        let c = &mut codes[block*16..block*16+16];
+        let p = &mut params[block*2..block*2+2];
+        // SAFETY: the chunks above contain exactly 32 floats and 16 output bytes.
+        let lo = unsafe { _mm512_loadu_ps(x.as_ptr()) };
+        let hi = unsafe { _mm512_loadu_ps(x.as_ptr().add(16)) };
+        let min = _mm512_reduce_min_ps(_mm512_min_ps(lo, hi));
+        let max = _mm512_reduce_max_ps(_mm512_max_ps(lo, hi));
+        let d = f16::from_f32((max - min) * (1.0 / 15.0));
+        let m = f16::from_f32(min);
+        p.copy_from_slice(&[d.to_bits(), m.to_bits()]);
+        let inv = _mm512_set1_ps(if d.to_f32() > 0.0 { 1.0 / d.to_f32() } else { 0.0 });
+        let offset = _mm512_set1_ps(m.to_f32());
+        let q = |v| {
+            let y = _mm512_mul_ps(_mm512_sub_ps(v, offset), inv);
+            let y = _mm512_min_ps(_mm512_max_ps(y, _mm512_setzero_ps()), _mm512_set1_ps(15.0));
+            // Match Rust round() at half-integers, including the float just below 0.5.
+            let i = _mm512_cvttps_epi32(y);
+            let cutoff = _mm512_add_ps(_mm512_cvtepi32_ps(i), _mm512_set1_ps(0.5));
+            let up = _mm512_cmp_ps_mask::<_CMP_GE_OQ>(y, cutoff);
+            _mm512_mask_add_epi32(i, up, i, _mm512_set1_epi32(1))
+        };
+        let packed = _mm512_or_si512(q(lo), _mm512_slli_epi32::<4>(q(hi)));
+        unsafe { _mm_storeu_si128(c.as_mut_ptr().cast(), _mm512_cvtepi32_epi8(packed)) };
+    }
+}
+
+#[test]
+fn asr_q41_matches_scalar() {
+    let (rows, k) = (288usize, 1024usize);
+    let mut data: Vec<_> = (0..rows * k).map(|i| ((i.wrapping_mul(31337usize) % 65537) as f32 - 32000.0) / 8192.0).collect();
+    data[..32].fill(-0.125);
+    data[32..64].fill(0.5);
+    data[32] = 0.0;
+    data[33] = 15.0;
+    data[34] = 0.5f32.next_down();
+    let mut c = vec![0; data.len() / 2];
+    let mut p = vec![0; data.len() / 16];
+    q41_scalar(&data, &mut c, &mut p);
+    let (codes, params) = pack_q41(&data, rows, k, false);
+    assert_eq!(codes, c);
+    assert_eq!(params, p);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        let (codes, params) = pack_q41(&data, rows, k, true);
+        for r in 0..rows {
+            for b in 0..k/32 {
+                let i = r * (k/32) + b;
+                let j = (r/32) * k + b * 32 + r%32;
+                assert_eq!(codes[j*16..j*16+16], c[i*16..i*16+16]);
+                assert_eq!(params[j*2..j*2+2], p[i*2..i*2+2]);
+            }
         }
     }
 }
 
+/// Quantize F32 matrices into separate Q4_1 codes and half2(d, m) streams.
+fn pack_q41(data: &[f32], rows: usize, k: usize, tiled: bool) -> (Vec<u8>, Vec<u16>) {
+    assert_eq!(data.len(), rows * k);
+    assert_eq!(k % 32, 0);
+    let mut codes = vec![0u8; data.len() / 2];
+    let mut params = vec![0u16; data.len() / 16];
+    let quant = |x: &[f32], c: &mut [u8], p: &mut [u16]| {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: checked the only additional CPU feature above.
+            return unsafe { q41_avx512(x, c, p, if tiled { k/32 } else { 0 }) };
+        }
+        q41_scalar(x, c, p);
+    };
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(12);
+    // Don't launch a dozen threads for small projections. Run the first
+    // chunk on the calling thread while the other chunks are in flight.
+    let alignment = if tiled { 32*k } else { 32 };
+    let chunk = data.len().div_ceil(threads).max(256 * 1024).next_multiple_of(alignment);
+    std::thread::scope(|s| {
+        let mut parts = data.chunks(chunk).zip(codes.chunks_mut(chunk/2)).zip(params.chunks_mut(chunk/16));
+        let first = parts.next();
+        for ((x, c), p) in parts { s.spawn(move || quant(x, c, p)); }
+        if let Some(((x, c), p)) = first { quant(x, c, p); }
+    });
+    (codes, params)
+}
+
+fn tiled_q41(rows: usize, k: usize) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+    let tiled = k >= 1024 && rows % 32 == 0 && is_x86_feature_detected!("avx512f");
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "macos"))))]
+    let tiled = false;
+    tiled
+}
+
+impl Cache {
+    pub(crate) fn half(&mut self, keep: &mut Vec<Buf>, gpu: &Gpu, dummy: usize,
+        st: &Safetensors, name: &str, rows: usize, k: usize) -> Result<EncW> {
+        self.matrix(keep, gpu, dummy, name, rows, k, WeightFmt::F16, false,
+            || st.f32_weights(name))
+    }
+
+    pub(crate) fn matrix<'a>(
+        &mut self, keep: &mut Vec<Buf>, gpu: &Gpu, dummy: usize, name: &str,
+        rows: usize, k: usize, mode: WeightFmt, encoder: bool,
+        load: impl FnOnce() -> Result<Cow<'a, [f32]>>,
+    ) -> Result<EncW> {
+        let tiled = encoder && mode == WeightFmt::Q4_1 && tiled_q41(rows, k);
+        let fmt = if tiled { kernels::qwen4::Q4_MM_Q4_1_TILE } else { mode.mm_fmt() };
+        let n = rows.checked_mul(k).filter(|&n| n <= usize::MAX/2)
+            .ok_or_else(|| anyhow::anyhow!("invalid ASR matrix size: {name}"))?;
+        let (nc, np) = match mode {
+            WeightFmt::Bf16 | WeightFmt::F16 => (2*n, 0),
+            WeightFmt::Q4_0 => (n/2, n/16),
+            WeightFmt::Q4_1 => (n/2, n/8),
+            WeightFmt::Q5_0 => (n/2, n/32*6),
+            WeightFmt::Q8_0 => (n, n/16),
+        };
+        anyhow::ensure!(n > 0 && (np == 0 || k % 32 == 0), "invalid ASR dimensions: {name}");
+        let key = format!("{name}:{rows}:{k}:{fmt}\0");
+        let mut upload = |codes: &[u8], params: &[u8]| -> Result<EncW> {
+            let ci = alloc_bytes(keep, gpu, nc as u64)?;
+            gpu.write_buf(&keep[ci], codes)?;
+            let pi = if np == 0 { dummy } else {
+                let pi = alloc_bytes(keep, gpu, np as u64)?;
+                gpu.write_buf(&keep[pi], params)?;
+                pi
+            };
+            Ok(EncW { ci, pi, fmt, rows: rows as u32, k: k as u32 })
+        };
+        if let Some((codes, params)) = self.get(key.as_bytes(), nc, np) {
+            return upload(codes, params);
+        }
+        let x = load()?;
+        anyhow::ensure!(x.len() == n, "wrong tensor size for {name}: {} != {n}", x.len());
+        let (codes, params) = match mode {
+            WeightFmt::Q4_0 => quantize_q4_0_rows(&x, rows, k),
+            WeightFmt::Q4_1 => pack_q41(&x, rows, k, tiled),
+            WeightFmt::Q5_0 => quantize_q5_0_rows(&x, rows, k),
+            WeightFmt::Q8_0 => quantize_q8_0_rows(&x, rows, k),
+            WeightFmt::F16 | WeightFmt::Bf16 => {
+                let bits: Vec<u16> = x.iter().map(|&v| if mode == WeightFmt::F16 {
+                    f16::from_f32(v).to_bits()
+                } else { bf16::from_f32(v).to_bits() }).collect();
+                let bytes = bytemuck::cast_slice(&bits);
+                self.put(key.as_bytes(), bytes, &[]);
+                return upload(bytes, &[]);
+            }
+        };
+        let params = bytemuck::cast_slice(&params);
+        self.put(key.as_bytes(), &codes, params);
+        upload(&codes, params)
+    }
+}
+
+#[cfg(test)]
 fn upload_dec_w(
     keep: &mut Vec<Buf>,
     gpu: &Gpu,
@@ -261,22 +401,23 @@ fn upload_dec_w(
     k: usize,
     fmt: WeightFmt,
 ) -> Result<DecW> {
-    let w = upload_enc_w(keep, gpu, i_dummy, data_f32, rows, k, fmt)?;
-    Ok(DecW { ci: w.ci, pi: w.pi, rows: w.rows, k: w.k })
-}
-
-fn concat_f32(st: &Safetensors, names: &[String]) -> Result<Vec<f32>> {
-    let mut out = Vec::new();
-    for n in names {
-        out.extend_from_slice(&st.read_f32(n)?);
-    }
-    Ok(out)
+    Ok(Cache::default().matrix(keep, gpu, i_dummy, "test", rows, k, fmt, false,
+        || Ok(Cow::Borrowed(data_f32)))?.decoder())
 }
 
 impl CohereAsrGpu {
     pub fn load(gpu: &Gpu, dir: &Path, quant: CohereQuant) -> Result<Self> {
         let t0 = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        check_asr_device(gpu)?;
         let cfg = CohereAsrConfig::from_dir(dir)?;
+        anyhow::ensure!(
+            matches!((cfg.enc_dim, cfg.enc_head_dim), (768, 96) | (1280, 160))
+                && cfg.enc_heads == 8 && cfg.enc_conv_kernel == 9 && cfg.enc_layers > 0
+                && cfg.enc_sub_channels == 256 && cfg.enc_sub_factor == 8 && cfg.num_mel_bins == N_MELS
+                && (cfg.dec_dim, cfg.dec_heads, cfg.dec_kv_heads, cfg.dec_head_dim) == (1024, 8, 4, 128),
+            "unsupported Cohere ASR dimensions (expected Transcribe 2.0 Nano or Full)"
+        );
         let tok = CohereAsrTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
 
@@ -294,6 +435,7 @@ impl CohereAsrGpu {
 
         let enc_mode = quant.enc;
         let dec_mode = quant.dec;
+        let mut cache = Cache::open(dir, &st, &format!("cohere-{enc_mode:?}-{dec_mode:?}"));
 
         let mut keep = Vec::new();
         let i_dummy = alloc_bytes(&mut keep, gpu, 64)?;
@@ -317,21 +459,19 @@ impl CohereAsrGpu {
             c0_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.0.bias")?)?,
             c2_w: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.2.weight")?)?,
             c2_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.2.bias")?)?,
-            c3_w: upload_enc_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder.pre_encode.conv.3.weight")?, 256, 256, WeightFmt::F16)?,
+            c3_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.pre_encode.conv.3.weight", 256, 256)?,
             c3_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.3.bias")?)?,
             c5_w: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.5.weight")?)?,
             c5_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.5.bias")?)?,
-            c6_w: upload_enc_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder.pre_encode.conv.6.weight")?, 256, 256, WeightFmt::F16)?,
+            c6_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.pre_encode.conv.6.weight", 256, 256)?,
             c6_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.conv.6.bias")?)?,
-            out_w: upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32("encoder.pre_encode.out.weight")?,
-                cfg.enc_dim, cfg.enc_sub_channels * (cfg.num_mel_bins / cfg.enc_sub_factor), WeightFmt::F16,
-            )?,
+            out_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.pre_encode.out.weight",
+                cfg.enc_dim, cfg.enc_sub_channels * (cfg.num_mel_bins / cfg.enc_sub_factor))?,
             out_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.pre_encode.out.bias")?)?,
         };
 
         // 2. Encoder Conformer layers (24 Nano / 48 Full)
+        let mut scratch = Vec::new();
         let mut enc_layers = Vec::with_capacity(cfg.enc_layers);
         for l in 0..cfg.enc_layers {
             let p = format!("encoder.layers.{l}");
@@ -353,62 +493,34 @@ impl CohereAsrGpu {
                 dw_b_folded[c] = (dw_b_raw[c] - bn_mean[c]) * s + bn_b[c];
             }
 
-            let ff1_gu = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[format!("{p}.feed_forward1.gate_proj.weight"), format!("{p}.feed_forward1.up_proj.weight")])?,
-                2 * cfg.enc_inter, cfg.enc_dim, enc_mode,
-            )?;
+            let mut matrix = |keep: &mut Vec<Buf>, names: &[&str], rows, k| {
+                let names: Vec<_> = names.iter().map(|n| format!("{p}.{n}.weight")).collect();
+                cache.matrix(keep, gpu, i_dummy, &names.join("+"), rows, k, enc_mode, true, || {
+                    st.concat_f32_into(&names, &mut scratch)?;
+                    Ok(Cow::Borrowed(scratch.as_slice()))
+                })
+            };
+            let ff1_gu = matrix(&mut keep, &["feed_forward1.gate_proj", "feed_forward1.up_proj"],
+                2 * cfg.enc_inter, cfg.enc_dim)?;
             let ff1_gu_b = upload_f32(
                 &mut keep, gpu,
-                &concat_f32(&st, &[format!("{p}.feed_forward1.gate_proj.bias"), format!("{p}.feed_forward1.up_proj.bias")])?,
+                &st.concat_f32(&[format!("{p}.feed_forward1.gate_proj.bias"), format!("{p}.feed_forward1.up_proj.bias")])?,
             )?;
-            let ff1_dn = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.feed_forward1.down_proj.weight"))?,
-                cfg.enc_dim, cfg.enc_inter, enc_mode,
-            )?;
+            let ff1_dn = matrix(&mut keep, &["feed_forward1.down_proj"], cfg.enc_dim, cfg.enc_inter)?;
             let ff1_dn_b = upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.feed_forward1.down_proj.bias"))?)?;
 
-            let qkv = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[
-                    format!("{p}.self_attn.linear_q.weight"),
-                    format!("{p}.self_attn.linear_k.weight"),
-                    format!("{p}.self_attn.linear_v.weight"),
-                ])?,
-                3 * cfg.enc_dim, cfg.enc_dim, enc_mode,
-            )?;
-            let o_proj = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.self_attn.linear_out.weight"))?,
-                cfg.enc_dim, cfg.enc_dim, enc_mode,
-            )?;
-
-            let pw1 = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.conv.pointwise_conv1.weight"))?,
-                2 * cfg.enc_dim, cfg.enc_dim, enc_mode,
-            )?;
-            let pw2 = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.conv.pointwise_conv2.weight"))?,
-                cfg.enc_dim, cfg.enc_dim, enc_mode,
-            )?;
-
-            let ff2_gu = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[format!("{p}.feed_forward2.gate_proj.weight"), format!("{p}.feed_forward2.up_proj.weight")])?,
-                2 * cfg.enc_inter, cfg.enc_dim, enc_mode,
-            )?;
+            let qkv = matrix(&mut keep, &["self_attn.linear_q", "self_attn.linear_k", "self_attn.linear_v"],
+                3 * cfg.enc_dim, cfg.enc_dim)?;
+            let o_proj = matrix(&mut keep, &["self_attn.linear_out"], cfg.enc_dim, cfg.enc_dim)?;
+            let pw1 = matrix(&mut keep, &["conv.pointwise_conv1"], 2 * cfg.enc_dim, cfg.enc_dim)?;
+            let pw2 = matrix(&mut keep, &["conv.pointwise_conv2"], cfg.enc_dim, cfg.enc_dim)?;
+            let ff2_gu = matrix(&mut keep, &["feed_forward2.gate_proj", "feed_forward2.up_proj"],
+                2 * cfg.enc_inter, cfg.enc_dim)?;
             let ff2_gu_b = upload_f32(
                 &mut keep, gpu,
-                &concat_f32(&st, &[format!("{p}.feed_forward2.gate_proj.bias"), format!("{p}.feed_forward2.up_proj.bias")])?,
+                &st.concat_f32(&[format!("{p}.feed_forward2.gate_proj.bias"), format!("{p}.feed_forward2.up_proj.bias")])?,
             )?;
-            let ff2_dn = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.feed_forward2.down_proj.weight"))?,
-                cfg.enc_dim, cfg.enc_inter, enc_mode,
-            )?;
+            let ff2_dn = matrix(&mut keep, &["feed_forward2.down_proj"], cfg.enc_dim, cfg.enc_inter)?;
             let ff2_dn_b = upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.feed_forward2.down_proj.bias"))?)?;
 
             enc_layers.push(EncLayerBufs {
@@ -433,11 +545,9 @@ impl CohereAsrGpu {
         }
 
         let i_enc_final_norm = upload_f32(&mut keep, gpu, &st.read_f32("encoder.final_norm.weight")?)?;
-        let enc_bridge = upload_enc_w(
-            &mut keep, gpu, i_dummy,
-            &st.read_f32("transf_decoder._decoder.encoder_bridge.weight")?,
-            cfg.dec_dim, cfg.enc_dim, WeightFmt::F16,
-        )?;
+        drop(scratch);
+        let enc_bridge = cache.matrix(&mut keep, gpu, i_dummy, "encoder_bridge", cfg.dec_dim,
+            cfg.enc_dim, WeightFmt::F16, true, || st.f32_weights("transf_decoder._decoder.encoder_bridge.weight"))?;
 
         // 3. Decoder layers (4 Nano / 8 Full)
         let mut dec_layers = Vec::with_capacity(cfg.dec_layers);
@@ -445,51 +555,20 @@ impl CohereAsrGpu {
         let kv_dim = cfg.dec_kv_heads * cfg.dec_head_dim;
         for l in 0..cfg.dec_layers {
             let p = format!("transf_decoder._decoder.layers.{l}");
-            let self_qkv = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[
-                    format!("{p}.self_attention.q_proj.weight"),
-                    format!("{p}.self_attention.k_proj.weight"),
-                    format!("{p}.self_attention.v_proj.weight"),
-                ])?,
-                q_dim + 2 * kv_dim, cfg.dec_dim, dec_mode,
-            )?;
-            let self_o = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.self_attention.o_proj.weight"))?,
-                cfg.dec_dim, q_dim, dec_mode,
-            )?;
-            let cross_q = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.cross_attention.q_proj.weight"))?,
-                q_dim, cfg.dec_dim, dec_mode,
-            )?;
-            let cross_kv = upload_enc_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[
-                    format!("{p}.cross_attention.k_proj.weight"),
-                    format!("{p}.cross_attention.v_proj.weight"),
-                ])?,
-                2 * q_dim, cfg.dec_dim, WeightFmt::F16,
-            )?;
-            let cross_o = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.cross_attention.o_proj.weight"))?,
-                cfg.dec_dim, q_dim, dec_mode,
-            )?;
-            let ffn_gu = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &concat_f32(&st, &[
-                    format!("{p}.ffn.gate_proj.weight"),
-                    format!("{p}.ffn.up_proj.weight"),
-                ])?,
-                2 * cfg.dec_inter, cfg.dec_dim, dec_mode,
-            )?;
-            let ffn_dn = upload_dec_w(
-                &mut keep, gpu, i_dummy,
-                &st.read_f32(&format!("{p}.ffn.down_proj.weight"))?,
-                cfg.dec_dim, cfg.dec_inter, dec_mode,
-            )?;
+            let mut matrix = |names: &[&str], rows, k, mode| {
+                let names: Vec<_> = names.iter().map(|n| format!("{p}.{n}.weight")).collect();
+                cache.matrix(&mut keep, gpu, i_dummy, &names.join("+"), rows, k, mode, false,
+                    || Ok(Cow::Owned(st.concat_f32(&names)?)))
+            };
+            let self_qkv = matrix(&["self_attention.q_proj", "self_attention.k_proj", "self_attention.v_proj"],
+                q_dim + 2 * kv_dim, cfg.dec_dim, dec_mode)?.decoder();
+            let self_o = matrix(&["self_attention.o_proj"], cfg.dec_dim, q_dim, dec_mode)?.decoder();
+            let cross_q = matrix(&["cross_attention.q_proj"], q_dim, cfg.dec_dim, dec_mode)?.decoder();
+            let cross_kv = matrix(&["cross_attention.k_proj", "cross_attention.v_proj"],
+                2 * q_dim, cfg.dec_dim, WeightFmt::F16)?;
+            let cross_o = matrix(&["cross_attention.o_proj"], cfg.dec_dim, q_dim, dec_mode)?.decoder();
+            let ffn_gu = matrix(&["ffn.gate_proj", "ffn.up_proj"], 2 * cfg.dec_inter, cfg.dec_dim, dec_mode)?.decoder();
+            let ffn_dn = matrix(&["ffn.down_proj"], cfg.dec_dim, cfg.dec_inter, dec_mode)?.decoder();
 
             let self_kv_bytes = (cfg.dec_kv_heads * MAX_DEC_TOKENS * cfg.dec_head_dim * 2) as u64;
             let cross_kv_bytes = (cfg.dec_heads * MAX_ENC_FRAMES * cfg.dec_head_dim * 2) as u64;
@@ -517,13 +596,15 @@ impl CohereAsrGpu {
         }
 
         let i_dec_final_norm = upload_f32(&mut keep, gpu, &st.read_f32("transf_decoder._decoder.final_norm.weight")?)?;
-        let emb_f32 = st.read_f32("transf_decoder._decoder.embedding.token_embedding.weight")?;
-        let emb_f16: Vec<u16> = emb_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-        let i_embed_f16 = upload_f16_bits(&mut keep, gpu, &emb_f16)?;
-        let lm_head = match dec_mode {
-            WeightFmt::F16 => DecW { ci: i_embed_f16, pi: i_dummy, rows: cfg.vocab_size as u32, k: cfg.dec_dim as u32 },
-            other => upload_dec_w(&mut keep, gpu, i_dummy, &emb_f32, cfg.vocab_size, cfg.dec_dim, other)?,
+        let embedding = || st.f32_weights("transf_decoder._decoder.embedding.token_embedding.weight");
+        let embed = cache.matrix(&mut keep, gpu, i_dummy, "embedding", cfg.vocab_size,
+            cfg.dec_dim, WeightFmt::F16, false, embedding)?;
+        let i_embed_f16 = embed.ci;
+        let lm_head = if dec_mode == WeightFmt::F16 { embed.decoder() } else {
+            cache.matrix(&mut keep, gpu, i_dummy, "lm_head", cfg.vocab_size,
+                cfg.dec_dim, dec_mode, false, embedding)?.decoder()
         };
+        cache.finish();
 
         // 4. Scratch buffers (F16 subsampler + lifetime aliasing saves ~100 MiB!)
         let t1_max = (MAX_MEL_FRAMES + 1) / 2;
@@ -759,11 +840,25 @@ impl CohereAsrGpu {
         })
     }
 
+    fn encoder_tile(&self, t_enc: usize) -> (u32, u32) {
+        // RDNA rereads the entire weight matrix for each frame tile. Avoid
+        // doubling that traffic just to save padding on the final tile.
+        let (bm, bn) = if cfg!(target_os = "macos") {
+            (64, if (1..=32).contains(&(t_enc % 64)) { 32 } else { 64 })
+        } else if t_enc <= 32 {
+            (64, 32)
+        } else if self.cfg.enc_dim == 1280 && t_enc >= 96 {
+            (128, 128)
+        } else {
+            (64, 64)
+        };
+        let bm = std::env::var("COHERE_BM").ok().and_then(|v| v.parse().ok()).unwrap_or(bm);
+        let bn = std::env::var("COHERE_BN").ok().and_then(|v| v.parse().ok()).unwrap_or(bn);
+        (bm, bn)
+    }
+
     fn build_encoder_cmd(&self, gpu: &Gpu, mel_frames: usize, t_enc: usize) -> Result<(RecordedCmd, Vec<Pipe>)> {
-        let bm = std::env::var("COHERE_BM").ok().and_then(|v| v.parse().ok()).unwrap_or(64u32);
-        // Adaptive BN: pick 32 when t_enc % 64 is in 1..=32 to avoid >50% wasted tail tile!
-        let default_bn = if t_enc <= 32 || (t_enc % 64 != 0 && t_enc % 64 <= 32) { 32u32 } else { 64u32 };
-        let bn = std::env::var("COHERE_BN").ok().and_then(|v| v.parse().ok()).unwrap_or(default_bn);
+        let (bm, bn) = self.encoder_tile(t_enc);
         let f16_acc = std::env::var("COHERE_F16_ACC").ok().as_deref() == Some("1");
         let d = &self.keep[self.i_dummy];
         let mut local_pipes: Vec<Pipe> = Vec::new();
@@ -870,7 +965,7 @@ impl CohereAsrGpu {
 
         let attn_d_max = if dh <= 96 { 96u32 } else { 160u32 };
         let p_attn = push_p(&mut local_pipes, pipe_cohere_op_spec(
-            gpu, COHERE_OP_ENC_ATTN, attn_d_max, 128,
+            gpu, COHERE_OP_ENC_ATTN, attn_d_max, ATTN_WG,
             &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v],
             &self.keep[self.i_enc_attn_o], d, d, d,
         )?);
@@ -1034,11 +1129,14 @@ impl CohereAsrGpu {
             self.profile_encoder_breakdown(gpu, mel_frames, t_enc)?;
         }
 
-        // 3. Decoder prompt prefill (1 GPU submission for all 5 prefix tokens) + batched K=8 decode
+        // 3. Decoder prompt prefill followed by fixed-size recorded decode batches.
         let t_dec_start = Instant::now();
         let prompt = self.tok.build_prompt(lang, mode, pnc)?;
         anyhow::ensure!(prompt.len() == PROMPT_LEN_FIXED, "expected {PROMPT_LEN_FIXED} prompt tokens, got {}", prompt.len());
-        let max_gen = max_tokens.min(MAX_DEC_TOKENS.saturating_sub(prompt.len()));
+        // Even a partial final batch executes all four KV writes. The first
+        // step replays the last prompt position.
+        let capacity = MAX_DEC_TOKENS - (prompt.len() - 1);
+        let max_gen = max_tokens.min(capacity / DEC_BATCH_K * DEC_BATCH_K);
 
         let mut p_arr = [0u32; 16];
         p_arr[..prompt.len()].copy_from_slice(&prompt);
@@ -1117,8 +1215,7 @@ impl CohereAsrGpu {
     #[allow(dead_code)]
     fn profile_encoder_breakdown(&self, gpu: &Gpu, mel_frames: usize, t_enc: usize) -> Result<()> {
         let fmt = self.enc_layers[0].ff1_gu.fmt;
-        let bm = 64u32;
-        let bn = if t_enc <= 32 { 32u32 } else { 64u32 };
+        let (bm, bn) = self.encoder_tile(t_enc);
         let d = &self.keep[self.i_dummy];
         let t32 = t_enc as u32;
         let d_enc = self.cfg.enc_dim as u32;
@@ -1142,7 +1239,7 @@ impl CohereAsrGpu {
         // 1. FF1 gate_up GEMM (x2 per layer for FF1+FF2)
         let p_gu = pipe_q4_mm_acc(gpu, fmt, true, 1, bm, bn, false, &self.keep[el.ff1_gu.ci], &self.keep[el.ff1_gu.pi], &self.keep[self.i_enc_norm], &self.keep[self.i_enc_gu], d, d)?;
         let t_gu = time_op(&p_gu, bytemuck::bytes_of(&PcQ4Mm { m: el.ff1_gu.rows, n: t32, k: el.ff1_gu.k, split_k: 1, hc: 1 }), el.ff1_gu.rows.div_ceil(bm), t32.div_ceil(bn))?;
-        let p_dn = pipe_q4_mm_acc(gpu, fmt, true, 1, bm, bn, false, &self.keep[el.ff1_dn.ci], &self.keep[el.ff1_dn.pi], &self.keep[self.i_enc_act], &self.keep[self.i_enc_tmp], d, d)?;
+        let p_dn = pipe_q4_mm_acc(gpu, el.ff1_dn.fmt, true, 1, bm, bn, false, &self.keep[el.ff1_dn.ci], &self.keep[el.ff1_dn.pi], &self.keep[self.i_enc_act], &self.keep[self.i_enc_tmp], d, d)?;
         let t_dn = time_op(&p_dn, bytemuck::bytes_of(&PcQ4Mm { m: el.ff1_dn.rows, n: t32, k: el.ff1_dn.k, split_k: 1, hc: 1 }), el.ff1_dn.rows.div_ceil(bm), t32.div_ceil(bn))?;
         let p_qkv = pipe_q4_mm_acc(gpu, fmt, true, 1, bm, bn, false, &self.keep[el.qkv.ci], &self.keep[el.qkv.pi], &self.keep[self.i_enc_norm], &self.keep[self.i_enc_qkv], d, d)?;
         let t_qkv = time_op(&p_qkv, bytemuck::bytes_of(&PcQ4Mm { m: el.qkv.rows, n: t32, k: el.qkv.k, split_k: 1, hc: 1 }), el.qkv.rows.div_ceil(bm), t32.div_ceil(bn))?;
@@ -1152,7 +1249,7 @@ impl CohereAsrGpu {
         let t_pw1 = time_op(&p_pw1, bytemuck::bytes_of(&PcQ4Mm { m: el.pw1.rows, n: t32, k: el.pw1.k, split_k: 1, hc: 1 }), el.pw1.rows.div_ceil(bm), t32.div_ceil(bn))?;
 
         let attn_d_max = if dh <= 96 { 96u32 } else { 160u32 };
-        let p_att = pipe_cohere_op_spec(gpu, COHERE_OP_ENC_ATTN, attn_d_max, 128, &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], &self.keep[self.i_enc_attn_o], d, d, d)?;
+        let p_att = pipe_cohere_op_spec(gpu, COHERE_OP_ENC_ATTN, attn_d_max, ATTN_WG, &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], &self.keep[self.i_enc_attn_o], d, d, d)?;
         let t_att = time_op(&p_att, &cohere_push(t32, n_h, dh, 0, 0, 0, 1.0 / (dh as f32).sqrt(), 0.0), t32.div_ceil(32), n_h)?;
         let p_dw = pipe_cohere_op(gpu, COHERE_OP_CONV_GLU_DW_SILU, 256, &self.keep[self.i_enc_qkv], &self.keep[el.pw1_b], &self.keep[el.dw_w], &self.keep[el.dw_b], &self.keep[self.i_enc_attn_o], d, d)?;
         let t_dw = time_op(&p_dw, &cohere_push(t32, d_enc, 0, 0, 0, 0, 0.0, 0.0), d_enc, 1)?;
@@ -1180,8 +1277,14 @@ mod tests {
     fn decoder_gemv_quant_formats_match_cpu() -> Result<()> {
         let gpu = match Gpu::new() {
             Ok(g) => g,
+            Err(e) if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() => return Err(e),
             Err(_) => return Ok(()),
         };
+        #[cfg(not(target_os = "macos"))]
+        if let Err(e) = check_asr_device(&gpu) {
+            if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() { return Err(e); }
+            return Ok(());
+        }
         let rows = 64usize;
         let k = 3072usize;
         let mut w = vec![0.0f32; rows * k];

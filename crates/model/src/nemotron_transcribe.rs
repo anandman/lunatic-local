@@ -143,18 +143,21 @@ pub fn mamba2_step_cpu(
     out
 }
 
-#[cfg(all(test, feature = "vulkan", target_os = "macos"))]
+#[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::*;
     use kernels::nemotron_asr::{nem_push, pipe_nem_op, NEM_OP_MAMBA2_STEP};
     use vk::{Gpu, Item};
 
     #[test]
-    fn mamba2_metal_step_matches_cpu_reference() -> Result<()> {
+    fn mamba2_gpu_step_matches_cpu_reference() -> Result<()> {
         let gpu = match Gpu::new() {
             Ok(g) => g,
+            Err(e) if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() => return Err(e),
             Err(_) => return Ok(()),
         };
+        #[cfg(not(target_os = "macos"))]
+        if crate::cohere_asr_gpu::check_asr_device(&gpu).is_err() { return Ok(()); }
         let (h_heads, p_dim, n_state, n_groups) = (64usize, 64usize, 128usize, 8usize);
         let gen = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
             (0..n).map(|i| ((((i + seed) * 2654435761) >> 16) as i16 as f32 / 32768.0) * scale).collect()
@@ -191,7 +194,7 @@ mod tests {
         let mut got_y = vec![0.0f32; ref_y.len()];
         gpu.read_buf(&b_o, bytemuck::cast_slice_mut(&mut got_y))?;
         let max_err = got_y.iter().zip(&ref_y).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(max_err < 1e-5, "Mamba-2 Metal step max_err={max_err}");
+        assert!(max_err < 1e-5, "Mamba-2 GPU step max_err={max_err}");
         Ok(())
     }
 }

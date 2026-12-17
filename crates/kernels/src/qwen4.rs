@@ -643,6 +643,8 @@ pub const Q4_MM_Q4_1: u32 = 19;
 pub const Q4_MM_Q5_0: u32 = 20;
 pub const Q4_MM_Q5_1: u32 = 21;
 pub const Q4_MM_IQ4NL: u32 = 22;
+/// RDNA WMMA only: Q4_1 blocks in [row / 32, k / 32, row % 32] order.
+pub const Q4_MM_Q4_1_TILE: u32 = 23;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

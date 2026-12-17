@@ -20,20 +20,20 @@ fn main() {
     use std::process::Command;
     let out = std::env::var("OUT_DIR").unwrap();
     let vk_shaders = std::path::Path::new("../vk/shaders").canonicalize().expect("shader dir");
-    for s in OWNED {
-        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{s}.comp")).display());
-    }
+    println!("cargo:rerun-if-changed={}", vk_shaders.join("asr_common.glsl").display());
     println!("cargo:rerun-if-changed={}", vk_shaders.join("gemv_tables.inc").display());
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED {
+    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops"]) {
+        println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
         let combined = src.replace("// TABLES-HERE", &tables);
         let tmp = format!("{out}/{shader}_combined.comp");
         std::fs::write(&tmp, &combined).expect("write combined shader");
         let ok = Command::new("glslc")
+            .arg(format!("-I{}", vk_shaders.display()))
             .args([
                 "--target-env=vulkan1.3", "-O",
                 "-o", &format!("{out}/{shader}.spv"),

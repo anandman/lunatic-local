@@ -3,7 +3,9 @@
 pub mod blocks;
 pub mod burst_draft;
 pub mod cohere_asr;
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
+mod asr_cache;
+#[cfg(feature = "vulkan")]
 pub mod cohere_asr_gpu;
 pub mod cohere_audio;
 pub mod config;
@@ -26,7 +28,7 @@ pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
 pub mod nemotron_asr;
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub mod nemotron_asr_gpu;
 pub mod nemotron_transcribe;
 pub mod qwen35;
