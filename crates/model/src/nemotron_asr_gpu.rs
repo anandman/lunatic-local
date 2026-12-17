@@ -1,8 +1,9 @@
-//! Native Apple Silicon Metal 4 inference engine for NVIDIA Nemotron 3.5 ASR Streaming 0.6B
+//! Vulkan / Metal inference engine for NVIDIA Nemotron 3.5 ASR Streaming 0.6B
 //! (`nemotron3_5_asr`: 24L FastConformer + Relative-Pos Sliding-Window Attention + 2L LSTM RNN-T).
 
 use anyhow::{bail, Result};
-use half::{bf16, f16};
+use half::f16;
+use std::borrow::Cow;
 use kernels::nemotron_asr::*;
 use kernels::qwen4::{pipe_q4_mm_acc, PcQ4Mm, Q4_MM_F16};
 use std::collections::HashMap;
@@ -10,23 +11,14 @@ use std::path::Path;
 use std::time::Instant;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
-use crate::cohere_asr_gpu::{
-    quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows, quantize_q8_0_rows, CohereTiming, WeightFmt,
-};
+use crate::asr_cache::Cache;
+use crate::cohere_asr_gpu::{CohereTiming, EncW as NemW, WeightFmt};
 use crate::cohere_audio::{split_audio_chunks, MelFrontend, N_MELS, SAMPLE_RATE};
 use crate::nemotron_asr::{NemotronAsrConfig, NemotronAsrTokenizer};
 use crate::safetensors::Safetensors;
 
 const MAX_MEL_FRAMES: usize = 3600;
 const MAX_ENC_FRAMES: usize = 512;
-
-struct NemW {
-    ci: usize,
-    pi: usize,
-    fmt: u32,
-    rows: u32,
-    k: u32,
-}
 
 struct NemSubBufs {
     c0_w: usize,
@@ -143,71 +135,21 @@ fn upload_f16_bits(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[u16]) -> Result<usize
     Ok(i)
 }
 
-fn upload_nem_w(
-    keep: &mut Vec<Buf>,
-    gpu: &Gpu,
-    i_dummy: usize,
-    data_f32: &[f32],
-    rows: usize,
-    k: usize,
-    fmt: WeightFmt,
-) -> Result<NemW> {
-    match fmt {
-        WeightFmt::Q4_0 => {
-            let (codes, params) = quantize_q4_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(NemW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q4_1 => {
-            let (codes, params) = quantize_q4_1_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(NemW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q5_0 => {
-            let (codes, params) = quantize_q5_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(NemW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Q8_0 => {
-            let (codes, params) = quantize_q8_0_rows(data_f32, rows, k);
-            let ci = alloc_bytes(keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(keep, gpu, &params)?;
-            Ok(NemW { ci, pi, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::F16 => {
-            let bits: Vec<u16> = data_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-            let ci = upload_f16_bits(keep, gpu, &bits)?;
-            Ok(NemW { ci, pi: i_dummy, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-        WeightFmt::Bf16 => {
-            let bits: Vec<u16> = data_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
-            let ci = upload_f16_bits(keep, gpu, &bits)?;
-            Ok(NemW { ci, pi: i_dummy, fmt: fmt.mm_fmt(), rows: rows as u32, k: k as u32 })
-        }
-    }
-}
-
-fn concat_f32(st: &Safetensors, names: &[String]) -> Result<Vec<f32>> {
-    let mut out = Vec::new();
-    for n in names {
-        out.extend_from_slice(&st.read_f32(n)?);
-    }
-    Ok(out)
-}
-
 impl NemotronAsrGpu {
     pub fn load(gpu: &Gpu, dir: &Path, enc_fmt: WeightFmt) -> Result<Self> {
         let t0 = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        crate::cohere_asr_gpu::check_asr_device(gpu)?;
         let cfg = NemotronAsrConfig::from_dir(dir)?;
+        anyhow::ensure!(
+            (cfg.enc_dim, cfg.enc_heads, cfg.enc_head_dim) == (1024, 8, 128)
+                && cfg.enc_conv_kernel == 9 && cfg.sub_channels == 256 && cfg.sub_factor == 8
+                && cfg.num_mel_bins == N_MELS && cfg.dec_dim == 640 && cfg.dec_layers == 2,
+            "unsupported Nemotron ASR dimensions (expected 3.5 ASR Streaming 0.6B)"
+        );
         let tok = NemotronAsrTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
+        let mut cache = Cache::open(dir, &st, &format!("nemotron-{enc_fmt:?}"));
         let mel = MelFrontend::new(None, None);
 
         let mut keep = Vec::new();
@@ -220,13 +162,13 @@ impl NemotronAsrGpu {
             c0_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.conv_in.bias")?)?,
             dw0_w: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.0.depthwise_conv.weight")?)?,
             dw0_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.0.depthwise_conv.bias")?)?,
-            pw0_w: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder.subsampling.layers.0.pointwise_conv.weight")?, 256, 256, WeightFmt::F16)?,
+            pw0_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.subsampling.layers.0.pointwise_conv.weight", 256, 256)?,
             pw0_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.0.pointwise_conv.bias")?)?,
             dw1_w: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.1.depthwise_conv.weight")?)?,
             dw1_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.1.depthwise_conv.bias")?)?,
-            pw1_w: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder.subsampling.layers.1.pointwise_conv.weight")?, 256, 256, WeightFmt::F16)?,
+            pw1_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.subsampling.layers.1.pointwise_conv.weight", 256, 256)?,
             pw1_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.layers.1.pointwise_conv.bias")?)?,
-            lin_w: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder.subsampling.linear.weight")?, cfg.enc_dim, sub_in_dim, WeightFmt::F16)?,
+            lin_w: cache.half(&mut keep, gpu, i_dummy, &st, "encoder.subsampling.linear.weight", cfg.enc_dim, sub_in_dim)?,
             lin_b: upload_f32(&mut keep, gpu, &st.read_f32("encoder.subsampling.linear.bias")?)?,
         };
 
@@ -234,40 +176,39 @@ impl NemotronAsrGpu {
         let mut layers = Vec::with_capacity(cfg.enc_layers);
         for l in 0..cfg.enc_layers {
             let p = format!("encoder.layers.{l}");
+            let mut matrix = |keep: &mut Vec<Buf>, names: &[&str], rows, k| {
+                let names: Vec<_> = names.iter().map(|n| format!("{p}.{n}.weight")).collect();
+                cache.matrix(keep, gpu, i_dummy, &names.join("+"), rows, k, enc_fmt, true, || {
+                    if names.len() == 1 { st.f32_weights(&names[0]) }
+                    else { Ok(Cow::Owned(st.concat_f32(&names)?)) }
+                })
+            };
             layers.push(NemLayerBufs {
                 norm_ff1_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_feed_forward1.weight"))?)?,
                 norm_ff1_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_feed_forward1.bias"))?)?,
-                ff1_l1: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.feed_forward1.linear1.weight"))?, cfg.enc_inter, cfg.enc_dim, enc_fmt)?,
-                ff1_l2: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.feed_forward1.linear2.weight"))?, cfg.enc_dim, cfg.enc_inter, enc_fmt)?,
+                ff1_l1: matrix(&mut keep, &["feed_forward1.linear1"], cfg.enc_inter, cfg.enc_dim)?,
+                ff1_l2: matrix(&mut keep, &["feed_forward1.linear2"], cfg.enc_dim, cfg.enc_inter)?,
 
                 norm_att_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_self_att.weight"))?)?,
                 norm_att_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_self_att.bias"))?)?,
-                qkv: upload_nem_w(
-                    &mut keep, gpu, i_dummy,
-                    &concat_f32(&st, &[
-                        format!("{p}.self_attn.q_proj.weight"),
-                        format!("{p}.self_attn.k_proj.weight"),
-                        format!("{p}.self_attn.v_proj.weight"),
-                    ])?,
-                    3 * cfg.enc_dim, cfg.enc_dim, enc_fmt,
-                )?,
-                rel_k: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.self_attn.relative_k_proj.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                qkv: matrix(&mut keep, &["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], 3 * cfg.enc_dim, cfg.enc_dim)?,
+                rel_k: matrix(&mut keep, &["self_attn.relative_k_proj"], cfg.enc_dim, cfg.enc_dim)?,
                 bias_u: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.self_attn.bias_u"))?)?,
                 bias_v: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.self_attn.bias_v"))?)?,
-                o_proj: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.self_attn.o_proj.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                o_proj: matrix(&mut keep, &["self_attn.o_proj"], cfg.enc_dim, cfg.enc_dim)?,
 
                 norm_conv_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_conv.weight"))?)?,
                 norm_conv_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_conv.bias"))?)?,
-                pw1: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.conv.pointwise_conv1.weight"))?, 2 * cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                pw1: matrix(&mut keep, &["conv.pointwise_conv1"], 2 * cfg.enc_dim, cfg.enc_dim)?,
                 dw_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.conv.depthwise_conv.weight"))?)?,
                 conv_ln_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.conv.norm.weight"))?)?,
                 conv_ln_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.conv.norm.bias"))?)?,
-                pw2: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.conv.pointwise_conv2.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                pw2: matrix(&mut keep, &["conv.pointwise_conv2"], cfg.enc_dim, cfg.enc_dim)?,
 
                 norm_ff2_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_feed_forward2.weight"))?)?,
                 norm_ff2_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_feed_forward2.bias"))?)?,
-                ff2_l1: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.feed_forward2.linear1.weight"))?, cfg.enc_inter, cfg.enc_dim, enc_fmt)?,
-                ff2_l2: upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32(&format!("{p}.feed_forward2.linear2.weight"))?, cfg.enc_dim, cfg.enc_inter, enc_fmt)?,
+                ff2_l1: matrix(&mut keep, &["feed_forward2.linear1"], cfg.enc_inter, cfg.enc_dim)?,
+                ff2_l2: matrix(&mut keep, &["feed_forward2.linear2"], cfg.enc_dim, cfg.enc_inter)?,
 
                 norm_out_w: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_out.weight"))?)?,
                 norm_out_b: upload_f32(&mut keep, gpu, &st.read_f32(&format!("{p}.norm_out.bias"))?)?,
@@ -275,22 +216,24 @@ impl NemotronAsrGpu {
         }
 
         // 3. Prompt projector (split W [2048, 1152] into W_h [2048, 1024] + W_p [2048, 128]!)
-        let pl1_all = st.read_f32("prompt_projector.linear_1.weight")?;
+        let pl1_all = st.f32_weights("prompt_projector.linear_1.weight")?;
         let in_tot = cfg.enc_dim + cfg.num_prompts;
-        let mut pl1_h = vec![0.0f32; cfg.prompt_inter * cfg.enc_dim];
+        let prompt_l1_h = cache.matrix(&mut keep, gpu, i_dummy, "prompt_projector.h", cfg.prompt_inter,
+            cfg.enc_dim, WeightFmt::F16, false, || {
+                let mut h = Vec::with_capacity(cfg.prompt_inter * cfg.enc_dim);
+                for row in pl1_all.chunks_exact(in_tot) { h.extend_from_slice(&row[..cfg.enc_dim]); }
+                Ok(Cow::Owned(h))
+            })?;
         let mut prompt_l1_p_cols = vec![0.0f32; cfg.prompt_inter * cfg.num_prompts];
         for r in 0..cfg.prompt_inter {
-            pl1_h[r * cfg.enc_dim..(r + 1) * cfg.enc_dim]
-                .copy_from_slice(&pl1_all[r * in_tot..r * in_tot + cfg.enc_dim]);
             prompt_l1_p_cols[r * cfg.num_prompts..(r + 1) * cfg.num_prompts]
                 .copy_from_slice(&pl1_all[r * in_tot + cfg.enc_dim..(r + 1) * in_tot]);
         }
         let prompt_l1_base_b = st.read_f32("prompt_projector.linear_1.bias")?;
-        let prompt_l1_h = upload_nem_w(&mut keep, gpu, i_dummy, &pl1_h, cfg.prompt_inter, cfg.enc_dim, WeightFmt::F16)?;
         let i_prompt_l1_eff_b = upload_f32(&mut keep, gpu, &prompt_l1_base_b)?;
-        let prompt_l2 = upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32("prompt_projector.linear_2.weight")?, cfg.enc_dim, cfg.prompt_inter, WeightFmt::F16)?;
+        let prompt_l2 = cache.half(&mut keep, gpu, i_dummy, &st, "prompt_projector.linear_2.weight", cfg.enc_dim, cfg.prompt_inter)?;
         let i_prompt_l2_b = upload_f32(&mut keep, gpu, &st.read_f32("prompt_projector.linear_2.bias")?)?;
-        let enc_proj = upload_nem_w(&mut keep, gpu, i_dummy, &st.read_f32("encoder_projector.weight")?, cfg.dec_dim, cfg.enc_dim, WeightFmt::F16)?;
+        let enc_proj = cache.half(&mut keep, gpu, i_dummy, &st, "encoder_projector.weight", cfg.dec_dim, cfg.enc_dim)?;
         let i_enc_proj_b = upload_f32(&mut keep, gpu, &st.read_f32("encoder_projector.bias")?)?;
 
         // 4. Encoder scratch (allocated before Joint so Joint binds i_enc_proj_out directly)
@@ -339,9 +282,7 @@ impl NemotronAsrGpu {
         // 5. GPU 2-layer LSTM predictor + decoder_projector + Batched Joint head
         //    Uses Q4_1 (3.2x less DRAM!) when quantized, F16 when enc_fmt is F16/Bf16.
         let use_q4_dec = !matches!(enc_fmt, WeightFmt::F16 | WeightFmt::Bf16);
-        let emb_f32 = st.read_f32("decoder.embedding.weight")?;
-        let emb_f16: Vec<u16> = emb_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-        let i_dec_emb = upload_f16_bits(&mut keep, gpu, &emb_f16)?;
+        let i_dec_emb = cache.half(&mut keep, gpu, i_dummy, &st, "decoder.embedding.weight", cfg.vocab_size, cfg.dec_dim)?.ci;
         let i_tok_state = alloc_bytes(&mut keep, gpu, 16)?;
         let i_lstm_gates = alloc_bytes(&mut keep, gpu, (4 * cfg.dec_dim * 4) as u64)?;
         let mut i_lstm_h = Vec::with_capacity(cfg.dec_layers);
@@ -350,27 +291,21 @@ impl NemotronAsrGpu {
         let mut lstm_wb_p = Vec::with_capacity(cfg.dec_layers);
         let mut lstm_bias = Vec::with_capacity(cfg.dec_layers);
         let dd = cfg.dec_dim;
+        let dec_fmt = if use_q4_dec { WeightFmt::Q4_1 } else { WeightFmt::F16 };
         for l in 0..cfg.dec_layers {
-            let w_ih = st.read_f32(&format!("decoder.lstm.weight_ih_l{l}"))?;
-            let w_hh = st.read_f32(&format!("decoder.lstm.weight_hh_l{l}"))?;
-            // Interleave rows: [w_ih[r, 0..dd], w_hh[r, 0..dd]] for 1 coalesced GEMV!
-            let mut w_both_f32 = vec![0.0f32; 4 * dd * 2 * dd];
-            for r in 0..4 * dd {
-                w_both_f32[r * 2 * dd..r * 2 * dd + dd].copy_from_slice(&w_ih[r * dd..(r + 1) * dd]);
-                w_both_f32[r * 2 * dd + dd..(r + 1) * 2 * dd].copy_from_slice(&w_hh[r * dd..(r + 1) * dd]);
-            }
-            if use_q4_dec {
-                let (codes, params) = quantize_q4_1_rows(&w_both_f32, 4 * dd, 2 * dd);
-                let ci = alloc_bytes(&mut keep, gpu, codes.len() as u64)?;
-                gpu.write_buf(&keep[ci], &codes)?;
-                let pi = upload_f16_bits(&mut keep, gpu, &params)?;
-                lstm_wb_c.push(ci);
-                lstm_wb_p.push(pi);
-            } else {
-                let bits: Vec<u16> = w_both_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-                lstm_wb_c.push(upload_f16_bits(&mut keep, gpu, &bits)?);
-                lstm_wb_p.push(i_dummy);
-            }
+            let w = cache.matrix(&mut keep, gpu, i_dummy, &format!("lstm.{l}"), 4*dd, 2*dd, dec_fmt, false, || {
+                let ih = st.f32_weights(&format!("decoder.lstm.weight_ih_l{l}"))?;
+                let hh = st.f32_weights(&format!("decoder.lstm.weight_hh_l{l}"))?;
+                // Interleave input and recurrent weights for one coalesced GEMV.
+                let mut both = Vec::with_capacity(8*dd*dd);
+                for (a, b) in ih.chunks_exact(dd).zip(hh.chunks_exact(dd)) {
+                    both.extend_from_slice(a);
+                    both.extend_from_slice(b);
+                }
+                Ok(Cow::Owned(both))
+            })?;
+            lstm_wb_c.push(w.ci);
+            lstm_wb_p.push(w.pi);
             let b_ih = st.read_f32(&format!("decoder.lstm.bias_ih_l{l}"))?;
             let b_hh = st.read_f32(&format!("decoder.lstm.bias_hh_l{l}"))?;
             let b_sum: Vec<f32> = b_ih.iter().zip(&b_hh).map(|(a, b)| a + b).collect();
@@ -378,22 +313,13 @@ impl NemotronAsrGpu {
             i_lstm_h.push(alloc_bytes(&mut keep, gpu, (dd * 4) as u64)?);
             i_lstm_c.push(alloc_bytes(&mut keep, gpu, (dd * 4) as u64)?);
         }
-        let dp_f32 = st.read_f32("decoder.decoder_projector.weight")?;
-        let dp_f16: Vec<u16> = dp_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-        let i_dec_proj_w = upload_f16_bits(&mut keep, gpu, &dp_f16)?;
+        let i_dec_proj_w = cache.half(&mut keep, gpu, i_dummy, &st, "decoder.decoder_projector.weight", dd, dd)?.ci;
         let i_dec_proj_b = upload_f32(&mut keep, gpu, &st.read_f32("decoder.decoder_projector.bias")?)?;
 
-        let jw_f32 = st.read_f32("joint.head.weight")?;
-        let (i_joint_wc, i_joint_wp) = if use_q4_dec {
-            let (codes, params) = quantize_q4_1_rows(&jw_f32, cfg.vocab_size, dd);
-            let ci = alloc_bytes(&mut keep, gpu, codes.len() as u64)?;
-            gpu.write_buf(&keep[ci], &codes)?;
-            let pi = upload_f16_bits(&mut keep, gpu, &params)?;
-            (ci, pi)
-        } else {
-            let jw_f16: Vec<u16> = jw_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-            (upload_f16_bits(&mut keep, gpu, &jw_f16)?, i_dummy)
-        };
+        let joint = cache.matrix(&mut keep, gpu, i_dummy, "joint.head", cfg.vocab_size, dd,
+            dec_fmt, false, || st.f32_weights("joint.head.weight"))?;
+        let (i_joint_wc, i_joint_wp) = (joint.ci, joint.pi);
+        cache.finish();
         let i_joint_b = upload_f32(&mut keep, gpu, &st.read_f32("joint.head.bias")?)?;
         let i_joint_state = alloc_bytes(&mut keep, gpu, 16)?;
         let i_joint_dec_u = alloc_bytes(&mut keep, gpu, (dd * 4) as u64)?;
@@ -487,7 +413,10 @@ impl NemotronAsrGpu {
 
     fn build_encoder_cmd(&self, gpu: &Gpu, mel_frames: usize, t_enc: usize) -> Result<(RecordedCmd, Vec<Pipe>)> {
         let bm = 64u32;
-        let bn = if t_enc <= 32 || (t_enc % 64 != 0 && t_enc % 64 <= 32) { 32u32 } else { 64u32 };
+        // On RDNA a partial final tile costs less than streaming the weights
+        // twice as often for all preceding frames.
+        let short_tail = (1..=32).contains(&(t_enc % 64));
+        let bn = if t_enc <= 32 || (cfg!(target_os = "macos") && short_tail) { 32u32 } else { 64u32 };
         let d = &self.keep[self.i_dummy];
         let mut lp: Vec<Pipe> = Vec::new();
         let mut meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();

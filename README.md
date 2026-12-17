@@ -532,6 +532,30 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 | **`c = 48`** | **190.6 – 203.9 tok/s** | **187.6 – 203.9 tok/s** | **4.4 tok/s** | 2.95 s |
 | **`c = 64`** *(53 active + 11 queued)* | **171.0 tok/s** | 168.4 tok/s | **5.0 tok/s** | 24.6 s *(wave 2)* |
 
+### Speech to text on AMD RDNA 3.5 (Vulkan)
+
+`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full and NVIDIA Nemotron 3.5 ASR Streaming 0.6B on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. This is file transcription, not a live microphone or HTTP streaming API.
+
+**ASR weight cache:** On first load, the CLI and benchmark tools write `.lunatic-<model>-<quantization>.asrc` inside the checkpoint directory. Subsequent launches memory-map the packed matrices and skip requantization. The first load includes the cost of writing the cache. Each quantization uses a separate file; keep the original safetensors. Changes to checkpoint shard metadata, the index, configuration, or packing layout invalidate cached data. Checksums detect damaged matrices. Read-only directories still work without writing a cache. Set `LUNATIC_ASR_CACHE=0` to bypass both reads and writes, or remove `.asrc` files to reclaim disk space. No audio or transcripts are stored in these files.
+
+```bash
+cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr
+# Download a checkpoint with the Hugging Face CLI. Keep each model in its own directory.
+hf download CohereLabs/cohere-transcribe-2.0-nano config.json tokenizer.json model.safetensors \
+  --local-dir models/cohere-transcribe-2.0-nano
+./target/release/lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en --quant q8_0
+```
+
+Other checkpoint IDs: `CohereLabs/cohere-transcribe-2.0` and `nvidia/nemotron-3.5-asr-streaming-0.6b`. Include `processor_config.json` for Nemotron language prompts. Weights are quantized at load time, not converted to GGUF. Run `lunatic-local transcribe --help` for options.
+
+Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr` or `perf_nemotron_asr` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
+
+| Checkpoint | Time | Real-time factor (audio duration / time) |
+|---|---:|---:|
+| Cohere Transcribe 2.0 Nano | 206.85 ms | 124.1× |
+| Cohere Transcribe 2.0 Full | 460.09 ms | 55.8× |
+| Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
+
 ### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
 
 Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`,

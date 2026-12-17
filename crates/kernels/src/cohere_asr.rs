@@ -1,4 +1,4 @@
-//! Native Apple Silicon Metal kernel descriptors for Cohere Transcribe 2.0 (Nano & Full).
+//! Vulkan and Metal kernel descriptors for Cohere Transcribe 2.0 (Nano & Full).
 
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
@@ -60,12 +60,19 @@ pub fn pipe_cohere_op_spec(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
+    #[cfg(not(target_os = "macos"))]
+    if op == COHERE_OP_ENC_ATTN {
+        anyhow::ensure!(wg == 64 && matches!(spec1, 96 | 160), "Cohere WMMA attention requires two Wave32 subgroups and head dimension 96 or 160");
+    }
     gpu.new_pipe_sg(
         COHERE_ASR_OPS_SPV,
         &[b0, b1, b2, b3, b4, b5, b6],
         std::mem::size_of::<PcCohereAsr>() as u32,
         wg,
+        #[cfg(target_os = "macos")]
         &[(0, op), (1, spec1)],
+        #[cfg(not(target_os = "macos"))]
+        &[(0, op), (1, spec1), (2, wg)],
         32,
     )
 }

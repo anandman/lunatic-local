@@ -57,6 +57,8 @@ pub struct TensorView {
 
 pub struct Safetensors {
     maps: Vec<Mmap>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) source_stamp: Option<Vec<u8>>,
     index: HashMap<String, TensorView>,
 }
 
@@ -91,10 +93,18 @@ impl Safetensors {
     }
 
     pub fn open_files(files: &[PathBuf]) -> Result<Self> {
+        #[cfg(feature = "vulkan")]
+        let mut source_stamp = Some(Vec::new());
         let mut maps = Vec::with_capacity(files.len());
         let mut index = HashMap::new();
         for (fi, path) in files.iter().enumerate() {
             let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            #[cfg(feature = "vulkan")]
+            if let Some(stamp) = &mut source_stamp {
+                if crate::asr_cache::stamp_file(stamp, path, &f).is_err() {
+                    source_stamp = None;
+                }
+            }
             let mmap = unsafe { Mmap::map(&f) }
                 .with_context(|| format!("mmap {}", path.display()))?;
             if mmap.len() < 8 {
@@ -147,7 +157,11 @@ impl Safetensors {
             }
             maps.push(mmap);
         }
-        Ok(Self { maps, index })
+        Ok(Self {
+            maps, index,
+            #[cfg(feature = "vulkan")]
+            source_stamp,
+        })
     }
 
     pub fn view(&self, name: &str) -> Result<&TensorView> {
@@ -163,30 +177,55 @@ impl Safetensors {
         Ok((v, &self.maps[v.file][v.start..v.end]))
     }
 
+    /// Borrow native, aligned F32 weights directly from the mapping. Unaligned
+    /// tensors and other dtypes still use the portable conversion path.
+    pub fn f32_weights(&self, name: &str) -> Result<std::borrow::Cow<'_, [f32]>> {
+        let (v, bytes) = self.raw(name)?;
+        if cfg!(target_endian = "little") && v.dtype == Dtype::F32 {
+            if let Ok(slice) = bytemuck::try_cast_slice(bytes) {
+                return Ok(std::borrow::Cow::Borrowed(slice));
+            }
+        }
+        Ok(std::borrow::Cow::Owned(self.read_f32(name)?))
+    }
+
+    /// Assemble fused QKV and gate/up weights directly in the destination.
+    pub fn concat_f32(&self, names: &[String]) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.concat_f32_into(names, &mut out)?;
+        Ok(out)
+    }
+
+    /// Reuse the same conversion buffer across successive encoder matrices.
+    pub(crate) fn concat_f32_into(&self, names: &[String], out: &mut Vec<f32>) -> Result<()> {
+        let len = names.iter().try_fold(0usize, |n, name| -> Result<_> {
+            let v = self.view(name)?;
+            n.checked_add((v.end - v.start) / v.dtype.size_bytes()).context("concat size overflow")
+        })?;
+        out.clear();
+        out.reserve(len);
+        for name in names {
+            self.append_f32(name, out)?;
+        }
+        Ok(())
+    }
+
     /// Read any BF16 / F16 / F32 tensor into a contiguous `Vec<f32>`.
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.append_f32(name, &mut out)?;
+        Ok(out)
+    }
+
+    fn append_f32(&self, name: &str, out: &mut Vec<f32>) -> Result<()> {
         let (v, bytes) = self.raw(name)?;
-        let n: usize = v.shape.iter().product();
-        let mut out = Vec::with_capacity(n);
         match v.dtype {
-            Dtype::F32 => {
-                for ch in bytes.chunks_exact(4) {
-                    out.push(f32::from_le_bytes(ch.try_into().unwrap()));
-                }
-            }
-            Dtype::Bf16 => {
-                for ch in bytes.chunks_exact(2) {
-                    out.push(bf16::from_le_bytes(ch.try_into().unwrap()).to_f32());
-                }
-            }
-            Dtype::F16 => {
-                for ch in bytes.chunks_exact(2) {
-                    out.push(f16::from_le_bytes(ch.try_into().unwrap()).to_f32());
-                }
-            }
+            Dtype::F32 => out.extend(bytes.chunks_exact(4).map(|ch| f32::from_le_bytes(ch.try_into().unwrap()))),
+            Dtype::Bf16 => out.extend(bytes.chunks_exact(2).map(|ch| bf16::from_le_bytes(ch.try_into().unwrap()).to_f32())),
+            Dtype::F16 => out.extend(bytes.chunks_exact(2).map(|ch| f16::from_le_bytes(ch.try_into().unwrap()).to_f32())),
             other => bail!("tensor {name} has unsupported float dtype {other:?}"),
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Read any BF16 / F16 / F32 tensor into a contiguous `Vec<u16>` (IEEE F16 bits).

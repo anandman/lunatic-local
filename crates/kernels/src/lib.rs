@@ -6,9 +6,7 @@
 //!   format, which is 56% of this model's bytes.
 //! - `gemv` — the generic decode-then-dot kernel for every other format.
 
-#[cfg(target_os = "macos")]
 pub mod cohere_asr;
-#[cfg(target_os = "macos")]
 pub mod nemotron_asr;
 pub mod elementwise;
 pub mod flint;

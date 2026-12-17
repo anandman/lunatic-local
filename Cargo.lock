@@ -565,6 +565,7 @@ version = "0.4.11"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "crc32fast",
  "gguf",
  "half",
  "image",

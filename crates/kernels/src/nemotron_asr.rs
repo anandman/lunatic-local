@@ -1,4 +1,4 @@
-//! Native Apple Silicon Metal kernel descriptors for NVIDIA Nemotron 3.5 ASR Streaming 0.6B.
+//! Vulkan and Metal kernel descriptors for NVIDIA Nemotron 3.5 ASR Streaming 0.6B.
 
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
@@ -60,7 +60,10 @@ pub fn pipe_nem_op(
         &[b0, b1, b2, b3, b4, b5, b6],
         std::mem::size_of::<PcNemotronAsr>() as u32,
         wg,
+        #[cfg(target_os = "macos")]
         &[(0, op)],
+        #[cfg(not(target_os = "macos"))]
+        &[(0, op), (2, wg)],
         32,
     )
 }
