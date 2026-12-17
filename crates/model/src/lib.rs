@@ -2,6 +2,10 @@
 //! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
 pub mod blocks;
 pub mod burst_draft;
+pub mod cohere_asr;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod cohere_asr_gpu;
+pub mod cohere_audio;
 pub mod config;
 pub mod cpu;
 pub mod cpu_lane;
@@ -33,6 +37,7 @@ pub mod qwen4;
 pub mod qwen4_dflash2_gpu;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_gpu;
+pub mod safetensors;
 pub mod suffix;
 #[cfg(feature = "vulkan")]
 mod qwen4_prefill;

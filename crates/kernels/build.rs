@@ -157,6 +157,16 @@ fn main() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
     }
+    // macOS-only native Metal shaders (no Vulkan GLSL counterpart needed yet).
+    for mshader in ["cohere_asr_ops"] {
+        let msl_path = metal_dir.join(format!("{mshader}.metal"));
+        println!("cargo:rerun-if-changed={}", msl_path.display());
+        let msl = std::fs::read_to_string(&msl_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", msl_path.display()));
+        let blob = pack_native_metal(&msl);
+        std::fs::write(format!("{out}/{mshader}.spv"), blob)
+            .unwrap_or_else(|e| panic!("write {mshader}.spv: {e}"));
+    }
 }
 
 #[cfg(target_os = "macos")]
