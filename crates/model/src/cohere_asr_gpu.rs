@@ -283,7 +283,7 @@ fn upload_f16_bits(keep: &mut Vec<Buf>, gpu: &Gpu, data: &[u16]) -> Result<usize
 }
 
 /// Quantize a `[rows, k]` F32 matrix into Q8_0 (`codes: i8 [rows*k]`, `params: f16 [rows*(k/32)]`) in parallel.
-fn quantize_q8_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+pub(crate) fn quantize_q8_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
     debug_assert_eq!(data.len(), rows * k);
     debug_assert_eq!(k % 32, 0);
     let nb = k / 32;
@@ -334,7 +334,7 @@ fn quantize_q8_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>
 }
 
 /// Quantize a `[rows, k]` F32 matrix into GGUF Q4_1 (`codes: [rows*(k/2)]` + `params: [rows*(k/32)]` half2(d, m)).
-fn quantize_q4_1_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+pub(crate) fn quantize_q4_1_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
     debug_assert_eq!(data.len(), rows * k);
     debug_assert_eq!(k % 32, 0);
     let nb = k / 32;
@@ -389,7 +389,7 @@ fn quantize_q4_1_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>
 }
 
 /// Quantize a `[rows, k]` F32 matrix into GGUF Q5_0 (`codes: [rows*(k/2)]` + `params: [rows*(k/32)]` 6B = [d_f16, qh_u32]).
-fn quantize_q5_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+pub(crate) fn quantize_q5_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
     debug_assert_eq!(data.len(), rows * k);
     debug_assert_eq!(k % 32, 0);
     let nb = k / 32;
@@ -495,7 +495,7 @@ fn upload_enc_w(
 }
 
 /// Quantize a `[rows, k]` F32 matrix into GGUF Q4_0 (`codes: [rows*(k/2)]` + `params: f16 [rows*(k/32)]`).
-fn quantize_q4_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
+pub(crate) fn quantize_q4_0_rows(data: &[f32], rows: usize, k: usize) -> (Vec<u8>, Vec<u16>) {
     debug_assert_eq!(data.len(), rows * k);
     debug_assert_eq!(k % 32, 0);
     let nb = k / 32;

@@ -25,6 +25,10 @@ pub mod gpu_prefill;
 pub mod inkling;
 #[cfg(feature = "vulkan")]
 pub mod inkling_gpu;
+pub mod nemotron_asr;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod nemotron_asr_gpu;
+pub mod nemotron_transcribe;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]
 pub mod qwen35_gpu;
