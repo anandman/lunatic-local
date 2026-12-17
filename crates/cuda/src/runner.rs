@@ -2,6 +2,8 @@
 
 use crate::config::{Inkling2Config, Inkling2QuantConfig};
 use crate::params::*;
+use crate::qwen4_config::DFlash2Config;
+use crate::qwen4_dflash2::Qwen4DFlash2;
 use crate::runtime::{Context, Device, DeviceBuffer, Event, Graph, GraphExec, Kernels, LaunchConfig, Sm, Stream};
 use crate::safetensors::Safetensors;
 use crate::weights::{
@@ -21,6 +23,7 @@ pub struct CudaSampleCfg {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CudaSpecStats {
+    pub cached_tokens: usize,
     pub drafted: usize,
     pub accepted: usize,
     pub rounds: usize,
@@ -153,6 +156,19 @@ pub(crate) struct PrefixCache {
     pub host_buf: Option<crate::runtime::HostMappedBuffer>,
 }
 
+fn prefix_regions<'a>(slot: &SingleSlot, draft: Option<&'a InklingDraft>) -> impl Iterator<Item = (u64, usize)> + 'a {
+    let rings = match draft {
+        Some(InklingDraft::DFlash2 { model, .. }) => Some(model),
+        _ => None,
+    };
+    std::iter::once((slot.arena.ptr(), slot.local_state_bytes)).chain(
+        rings
+            .into_iter()
+            .flat_map(|m| m.k_rings.iter().chain(&m.v_rings))
+            .map(|b| (b.ptr(), b.len())),
+    )
+}
+
 pub const MAX_SPEC_WIDTH: usize = 16;
 pub const MAX_BATCH_SLOTS: usize = 64;
 const MSLOT_BUCKETS: [usize; 6] = [2, 4, 8, 16, 32, 64];
@@ -255,7 +271,7 @@ impl MultiSlotPool {
         // `slot_ctx_cap` that serve advertises from rank 0; otherwise a rank with less free VRAM
         // bails in prefill validation while rank 0 launches the TP collective and blocks forever on
         // rank 1's sync flags.
-        let free_probe = shared_free_bytes.or_else(|| ctx.mem_info().ok().map(|(f, _)| f));
+        let free_probe = shared_free_bytes.or_else(|| ctx.memory_for_slots().ok());
         let slot_ctx_cap = if let Some(free_bytes) = free_probe {
             let reserve = (1152usize) << 20; // leave 1.125 GiB headroom for CUDA Graphs & driver
             let avail = free_bytes.saturating_sub(reserve);
@@ -407,16 +423,24 @@ pub(crate) struct SingleSlot {
     pub visits: Vec<VisitSlot>,
     pub mtp_layers: Vec<MtpLayerSlot>,
     pub d_round_io: DeviceBuffer,    // [pos, mtp_pos, draft_toks[0..bs], spec_argmax[0..bs], draft_confs[0..bs], emitted, emitted_toks[0..bs], old_mtp_len, last_row_idx]
+    pub d_sample_temps: DeviceBuffer,// [MAX_SPEC_WIDTH, 4] f32 ([temp, top_p, min_p, top_k])
+    pub d_sample_seeds: DeviceBuffer,// [MAX_SPEC_WIDTH] u64
     pub d_mtp_f_rnn_ptr: u64,        // [hidden] BF16 inside arena
     pub d_sconv_ptrs: DeviceBuffer,  // [num_visits * 4 * 2] u64
     pub decode_m1_warmed: bool,
     pub graph_decode_m1: Option<GraphExec>,
+    pub decode_m1_sample_warmed: bool,
+    pub graph_decode_m1_sample: Option<GraphExec>,
     pub decode_m1_taps_warmed: bool,
     pub graph_decode_m1_taps: Option<GraphExec>,
+    pub decode_m1_taps_sample_warmed: bool,
+    pub graph_decode_m1_taps_sample: Option<GraphExec>,
     pub verify_warmed: [bool; 6],
     pub graph_verify_w: [Option<GraphExec>; 6],
     pub round_w_warmed: [bool; MAX_SPEC_WIDTH],
     pub graph_round_w: [Option<GraphExec>; MAX_SPEC_WIDTH],
+    pub round_w_sample_warmed: [bool; MAX_SPEC_WIDTH],
+    pub graph_round_w_sample: [Option<GraphExec>; MAX_SPEC_WIDTH],
     pub measured_round_ms: [f32; MAX_SPEC_WIDTH],
     pub propose_warmed: bool,
     pub graph_propose: Option<GraphExec>,
@@ -621,6 +645,10 @@ impl SingleSlot {
         let bs = cfg.mtp.as_ref().map_or(8, |m| m.block_size).max(MAX_SPEC_WIDTH);
         let d_round_io = DeviceBuffer::alloc(ctx, ((6 + 4 * bs).max(256)) * 4)?;
         d_round_io.zero()?;
+        let d_sample_temps = DeviceBuffer::alloc(ctx, MAX_SPEC_WIDTH * 16)?;
+        d_sample_temps.zero()?;
+        let d_sample_seeds = DeviceBuffer::alloc(ctx, MAX_SPEC_WIDTH * 8)?;
+        d_sample_seeds.zero()?;
         let d_sconv_ptrs = DeviceBuffer::alloc(ctx, (t.num_visits() * 4 * 2 * 8).max(64))?;
         d_sconv_ptrs.zero()?;
 
@@ -634,16 +662,24 @@ impl SingleSlot {
             visits,
             mtp_layers,
             d_round_io,
+            d_sample_temps,
+            d_sample_seeds,
             d_mtp_f_rnn_ptr,
             d_sconv_ptrs,
             decode_m1_warmed: false,
             graph_decode_m1: None,
+            decode_m1_sample_warmed: false,
+            graph_decode_m1_sample: None,
             decode_m1_taps_warmed: false,
             graph_decode_m1_taps: None,
+            decode_m1_taps_sample_warmed: false,
+            graph_decode_m1_taps_sample: None,
             verify_warmed: [false; 6],
             graph_verify_w: std::array::from_fn(|_| None),
             round_w_warmed: [false; MAX_SPEC_WIDTH],
             graph_round_w: std::array::from_fn(|_| None),
+            round_w_sample_warmed: [false; MAX_SPEC_WIDTH],
+            graph_round_w_sample: std::array::from_fn(|_| None),
             measured_round_ms: [
                 2.85, 3.55, 4.15, 4.65, 5.10, 5.55, 5.95, 6.35,
                 6.80, 7.15, 7.50, 7.85, 8.20, 8.55, 8.90, 9.25,
@@ -969,7 +1005,22 @@ impl Drop for InklingCuda {
     }
 }
 
+enum InklingDraft {
+    DSpark(Box<crate::mtp::MtpCuda>),
+    DFlash2 {
+        model: Box<Qwen4DFlash2>,
+        packed_taps: DeviceBuffer,
+    },
+}
+
+impl InklingDraft {
+    fn dspark(model: crate::mtp::MtpCuda) -> Self {
+        Self::DSpark(Box::new(model))
+    }
+}
+
 pub struct InklingCuda {
+    match_decode_gqa: bool,
     pub(crate) ctx: Context,
     pub(crate) dev: Device,
     pub(crate) sm: Sm,
@@ -980,7 +1031,7 @@ pub struct InklingCuda {
     pub(crate) kernels: Kernels,
     pub cfg: Inkling2Config,
     pub(crate) weights: InklingWeights,
-    pub(crate) mtp: Option<crate::mtp::MtpCuda>,
+    mtp: Option<InklingDraft>,
     pub(crate) slot: SingleSlot,
     pub(crate) mslot: Option<MultiSlotPool>,
     pub(crate) scratch: Scratch,
@@ -1062,11 +1113,12 @@ impl InklingCuda {
         opts: CudaOpts,
         n_slots: usize,
     ) -> Result<Self> {
-        Self::open_on_device_with_slots(ckpt_dir, Device::get(0)?, ctx_len, chunk, opts, n_slots)
+        Self::open_on_device_with_slots(ckpt_dir, None, Device::get(0)?, ctx_len, chunk, opts, n_slots)
     }
 
     pub fn open_on_device_with_slots(
         ckpt_dir: &Path,
+        draft_dir: Option<&Path>,
         dev: Device,
         ctx_len: usize,
         chunk: usize,
@@ -1079,6 +1131,16 @@ impl InklingCuda {
         }
         let chunk = chunk.clamp(16, 4096);
         let cfg = Inkling2Config::load(ckpt_dir)?;
+        let df2 = if let Some(dir) = draft_dir.filter(|_| opts.load_mtp) {
+            if n_slots != 1 {
+                bail!("Inkling DFlash2 requires one slot");
+            }
+            let draft = DFlash2Config::load(dir)?;
+            draft.validate_inkling(&cfg)?;
+            Some((dir, draft))
+        } else {
+            None
+        };
         let quant = Inkling2QuantConfig::load_optional(ckpt_dir, cfg.text.num_hidden_layers)?;
         let st = Safetensors::open_dir(ckpt_dir)?;
 
@@ -1093,13 +1155,14 @@ impl InklingCuda {
         let mut weights = InklingWeights::load(&ctx, &stream, &kernels, &st, &cfg, quant.as_ref(), opts.fp8_dense_in, opts.mxfp8_wo)?;
         let max_rows = chunk.max(cfg.mtp.as_ref().map_or(8, |m| m.block_size));
 
-        let mtp = if opts.fp8_unembed {
+        let load_dspark = opts.load_mtp && df2.is_none();
+        let dspark = if opts.fp8_unembed {
             let old = std::mem::replace(&mut weights.unembed_w, LinearWeight::Bf16(DeviceBuffer::alloc(&ctx, 16)?));
             let LinearWeight::Bf16(unembed_bf16) = old else {
                 unreachable!("unembed starts as Bf16");
             };
             let unembed_fp8 = LinearWeight::quantize_ref_bf16(&ctx, &stream, &kernels, &unembed_bf16, cfg.text.vocab_size, cfg.text.hidden_size)?;
-            let loaded_mtp = if opts.load_mtp {
+            let loaded_mtp = if load_dspark {
                 crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &kernels, &cfg, &unembed_bf16, &unembed_fp8, max_rows, opts.fp8_mtp)?
             } else {
                 None
@@ -1107,13 +1170,41 @@ impl InklingCuda {
             drop(unembed_bf16);
             weights.unembed_w = unembed_fp8;
             loaded_mtp
-        } else if opts.load_mtp {
+        } else if load_dspark {
             let LinearWeight::Bf16(ref unembed_bf16) = weights.unembed_w else {
                 unreachable!("unembed starts as Bf16 before MTP fold");
             };
             crate::mtp::MtpCuda::load_optional(ckpt_dir, &ctx, &stream, &kernels, &cfg, unembed_bf16, &weights.unembed_w, max_rows, opts.fp8_mtp)?
         } else {
             None
+        };
+
+        let mtp = if let Some((dir, draft)) = df2 {
+            let t = &cfg.text;
+            let embed = st.get("model.llm.embed.weight", crate::safetensors::Dtype::Bf16, &[t.vocab_size, t.hidden_size])?;
+            let keep = max_rows.min(draft.sliding_window);
+            let packed_taps = DeviceBuffer::alloc(&ctx, keep * t.hidden_size * draft.target_layer_ids.len() * 2)?;
+            let shortlist = if sm == Sm::Sm121a && opts.fp8_mtp && weights.unembed_w.fp8_ptrs().is_some() {
+                crate::mtp::df2_static_ids(ckpt_dir, &cfg)?
+            } else {
+                None
+            };
+            let mut model = Qwen4DFlash2::load(
+                &ctx, &stream, &kernels, ckpt_dir, dir, draft, embed, &weights.unembed_w,
+                t.unpadded_vocab_size, keep, 1, opts.fp8_mtp, shortlist,
+            )?;
+            model.reset(&stream)?;
+            eprintln!(
+                "Inkling DFlash2: {} layers, visits {:?}, block {}, window {}, {} valid tokens",
+                model.cfg.num_hidden_layers, model.cfg.target_layer_ids, model.cfg.block_size,
+                model.cfg.sliding_window, t.unpadded_vocab_size
+            );
+            if let Some(sl) = &model.shortlist {
+                eprintln!("Inkling DFlash2 draft vocabulary: {} rows", sl.total_len);
+            }
+            Some(InklingDraft::DFlash2 { model: Box::new(model), packed_taps })
+        } else {
+            dspark.map(InklingDraft::dspark)
         };
 
         let has_mtp = mtp.is_some();
@@ -1210,7 +1301,7 @@ impl InklingCuda {
                 cfg.text.hidden_size,
             )?;
         }
-        let mtp = if let Some(gd) = eff_dspark {
+        let dspark = if let Some(gd) = eff_dspark {
             crate::mtp::MtpCuda::load_dspark_gguf(
                 g,
                 gd,
@@ -1225,6 +1316,7 @@ impl InklingCuda {
         } else {
             None
         };
+        let mtp = dspark.map(InklingDraft::dspark);
         let has_mtp = mtp.is_some();
         Self::finish_open(
             dev,
@@ -1355,8 +1447,8 @@ impl InklingCuda {
             (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
             _ => None,
         };
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1446,8 +1538,8 @@ impl InklingCuda {
             (Ok((f, _)), Err(_)) | (Err(_), Ok((f, _))) => Some(f),
             _ => None,
         };
-        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
-        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1, ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
+        let mut r0 = Self::finish_open(devices[0], sm0, ctx0, s0, pf0, ef0, ej0, k0, local_cfg.clone(), w0, mtp0.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[0].clone()), false, shared_free_bytes)?;
+        let mut r1 = Self::finish_open(devices[1], sm1, ctx1, s1, pf1, ef1, ej1, k1, local_cfg, w1, mtp1.map(InklingDraft::dspark), ctx_len, chunk, max_rows, opts, n_slots, has_mtp, Some(comm.endpoints[1].clone()), false, shared_free_bytes)?;
 
         if r0.cfg.text.vocab_size > 10_000 && !env_flag("INK_NO_WARMUP") {
             std::thread::scope(|scope| -> Result<()> {
@@ -1472,7 +1564,7 @@ impl InklingCuda {
         kernels: Kernels,
         cfg: Inkling2Config,
         weights: InklingWeights,
-        mtp: Option<crate::mtp::MtpCuda>,
+        mtp: Option<InklingDraft>,
         ctx_len: usize,
         chunk: usize,
         max_rows: usize,
@@ -1485,7 +1577,8 @@ impl InklingCuda {
     ) -> Result<Self> {
         let multi_slot = n_slots > 1;
         let scratch = Scratch::allocate(&ctx, &cfg, max_rows, has_mtp, multi_slot)?;
-        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp, opts.kv_fp8)?;
+        let df2 = matches!(mtp, Some(InklingDraft::DFlash2 { .. }));
+        let slot = SingleSlot::allocate(&ctx, &cfg, ctx_len, max_rows, has_mtp && !df2, opts.kv_fp8)?;
         if has_mtp {
             let mut sconv_pairs = Vec::with_capacity(cfg.text.num_visits() * 4 * 2);
             for visit in 0..cfg.text.num_visits() {
@@ -1534,7 +1627,7 @@ impl InklingCuda {
             1
         };
         let pf_enabled = !env_flag("INK_NO_PREFIX_CACHE");
-        let pf_host_buf = if pf_enabled && ctx_len >= chunk * 2 {
+        let pf_host_buf = if pf_enabled && !df2 && ctx_len >= chunk * 2 {
             crate::runtime::HostMappedBuffer::alloc_zeroed(&ctx, slot.local_state_bytes).ok()
         } else {
             None
@@ -1547,6 +1640,7 @@ impl InklingCuda {
             host_buf: pf_host_buf,
         };
         let mut runner = Self {
+            match_decode_gqa: sm == Sm::Sm121a && n_slots == 1 && tp_ep.is_none(),
             ctx,
             dev,
             sm,
@@ -1640,10 +1734,10 @@ impl InklingCuda {
             for &w in warm_widths {
                 let idx = w - 1;
                 self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&real_hdr), &self.stream)?;
-                self.pipelined_spec_round_body(w, bs)?;
+                self.pipelined_spec_round_body(w, bs, false)?;
                 self.slot.round_w_warmed[idx] = true;
                 self.slot.graph_round_w[idx] =
-                    try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                    try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, false))?;
                 self.stream.synchronize()?;
                 if let Some(exec) = self.slot.graph_round_w[idx].as_ref() {
                     let t0 = std::time::Instant::now();
@@ -1716,6 +1810,14 @@ impl InklingCuda {
 
     pub fn vram_used_bytes(&self) -> usize {
         self.ctx.mem_info().map(|(free, total)| total.saturating_sub(free)).unwrap_or(0)
+    }
+
+    pub(crate) fn draft_label(&self) -> &'static str {
+        match &self.mtp {
+            Some(InklingDraft::DFlash2 { .. }) => "dflash2 bs=8",
+            Some(InklingDraft::DSpark(_)) => "dspark bs=8",
+            None => "plain m=1",
+        }
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -2391,7 +2493,48 @@ impl InklingCuda {
         self.launch("ink2_residual_add_bf16", [(n_elems as u32).div_ceil(256), 1, 1], [256, 1, 1], &mut c)
     }
 
+    fn copy_prefix_state(&self, host: &crate::runtime::HostMappedBuffer, capture_taps: bool, restore: bool) -> Result<()> {
+        let draft = if capture_taps { self.mtp.as_ref() } else { None };
+        let mut offset = 0;
+        for (device, bytes) in prefix_regions(&self.slot, draft) {
+            debug_assert!(offset + bytes <= host.len());
+            let saved = host.ptr() + offset as u64;
+            let (dst, src) = if restore { (device, saved) } else { (saved, device) };
+            crate::runtime::copy_uva_async(dst, src, bytes, &self.stream)?;
+            offset += bytes;
+        }
+        Ok(())
+    }
+
+    fn note_draft_tokens(&mut self, reset_dspark: bool, toks: &[u32]) -> Result<()> {
+        match self.mtp.as_mut() {
+            Some(InklingDraft::DSpark(mtp)) => {
+                if reset_dspark {
+                    mtp.reset_shortlist_async(&self.stream)?;
+                }
+                mtp.note_tokens_async(toks, &self.weights, &self.stream, &self.kernels)
+            }
+            Some(InklingDraft::DFlash2 { model, .. }) => {
+                model.note_tokens_async(&self.stream, &self.kernels, &self.weights.unembed_w, toks)
+            }
+            None => Ok(()),
+        }
+    }
+
     pub fn prefill(&mut self, ids: &[u32], capture_taps: bool) -> Result<u32> {
+        self.prefill_with_stats(ids, capture_taps).map(|(token, _)| token)
+    }
+
+    fn prefill_with_stats(&mut self, ids: &[u32], capture_taps: bool) -> Result<(u32, usize)> {
+        self.prefill_with_stats_ex(ids, capture_taps, None)
+    }
+
+    fn prefill_with_stats_ex(
+        &mut self,
+        ids: &[u32],
+        capture_taps: bool,
+        sample_first_seed: Option<u64>,
+    ) -> Result<(u32, usize)> {
         if ids.is_empty() {
             bail!("prefill requires at least 1 token");
         }
@@ -2416,12 +2559,7 @@ impl InklingCuda {
             if can_hit {
                 if let Some(hm) = &self.prefix_cache.host_buf {
                     let cached_len = self.prefix_cache.tokens.len();
-                    crate::runtime::copy_uva_async(
-                        self.slot.arena.ptr(),
-                        hm.ptr(),
-                        self.slot.local_state_bytes,
-                        &self.stream,
-                    )?;
+                    self.copy_prefix_state(hm, cap_taps, true)?;
                     self.slot.pos = cached_len;
                     if cap_taps {
                         self.slot.mtp_len = cached_len;
@@ -2434,19 +2572,15 @@ impl InklingCuda {
                 self.prefix_cache.valid = false;
             }
             if cap_taps {
-                if let Some(mtp) = self.mtp.as_mut() {
-                    mtp.reset_shortlist_async(&self.stream)?;
-                    let tail = &ids[ids.len().saturating_sub(8192)..];
-                    mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
-                }
+                let tail = &ids[ids.len().saturating_sub(8192)..];
+                self.note_draft_tokens(true, tail)?;
             }
         } else if cap_taps {
-            if let Some(mtp) = self.mtp.as_mut() {
-                let tail = &ids[ids.len().saturating_sub(8192)..];
-                mtp.note_tokens_async(tail, &self.weights, &self.stream, &self.kernels)?;
-            }
+            let tail = &ids[ids.len().saturating_sub(8192)..];
+            self.note_draft_tokens(false, tail)?;
         }
 
+        let cached_tokens = cursor;
         let save_boundary = if was_at_zero && ids.len() > self.chunk {
             ((ids.len() - 1) / self.chunk) * self.chunk
         } else {
@@ -2474,7 +2608,7 @@ impl InklingCuda {
             };
             self.launch("ink2_embed_lookup", [step as u32, 1, 1], [256, 1, 1], &mut emb)?;
             let start_pos = self.slot.pos;
-            let greedy_tail_out = if is_last && self.cfg.text.vocab_size > 16384 {
+            let greedy_tail_out = if is_last && sample_first_seed.is_none() && self.cfg.text.vocab_size > 16384 {
                 Some(self.scratch.d_argmax_ids.ptr())
             } else {
                 None
@@ -2483,7 +2617,7 @@ impl InklingCuda {
             self.slot.pos += step;
             let next_cursor = cursor + step;
             if cap_taps {
-                if let Some(mtp) = self.mtp.as_ref() {
+                if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
                     let rem_end = ids.len() - next_cursor;
                     let rem_safe = if self.prefix_cache.enabled && save_boundary >= self.chunk {
                         if next_cursor < save_boundary {
@@ -2498,24 +2632,23 @@ impl InklingCuda {
                     };
                     let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
                     mtp.commit_taps_prefill(&mut self.slot, &self.scratch.d_captured_taps, step, rem_safe, mx_scr, &self.stream, &self.kernels)?;
+                } else {
+                    self.commit_df2_taps(step, 0, 0)?;
+                    self.slot.mtp_len += step;
                 }
             }
             cursor = next_cursor;
 
             if self.prefix_cache.enabled && save_boundary >= self.chunk && cursor == save_boundary {
                 if self.prefix_cache.host_buf.is_none() {
-                    match crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, self.slot.local_state_bytes) {
+                    let bytes = prefix_regions(&self.slot, self.mtp.as_ref()).map(|(_, len)| len).sum();
+                    match crate::runtime::HostMappedBuffer::alloc_zeroed(&self.ctx, bytes) {
                         Ok(hm) => self.prefix_cache.host_buf = Some(hm),
                         Err(_) => self.prefix_cache.enabled = false,
                     }
                 }
                 if let Some(hm) = &self.prefix_cache.host_buf {
-                    crate::runtime::copy_uva_async(
-                        hm.ptr(),
-                        self.slot.arena.ptr(),
-                        self.slot.local_state_bytes,
-                        &self.stream,
-                    )?;
+                    self.copy_prefix_state(hm, cap_taps, false)?;
                     self.prefix_cache.tokens.clear();
                     self.prefix_cache.tokens.extend_from_slice(&ids[..save_boundary]);
                     self.prefix_cache.has_mtp = cap_taps;
@@ -2523,14 +2656,46 @@ impl InklingCuda {
                 }
             }
         }
-        if self.cfg.text.vocab_size > 16384 {
+        if let Some(seed0) = sample_first_seed {
+            let seeds = [seed0];
+            self.slot.d_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds), &self.stream)?;
+            self.launch_sample_rows_gpu(1, self.scratch.d_argmax_ids.ptr())?;
             self.stream.synchronize()?;
             let mut id_bytes = [0u8; 4];
             self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
-            Ok(i32::from_le_bytes(id_bytes) as u32)
+            Ok((i32::from_le_bytes(id_bytes) as u32, cached_tokens))
+        } else if self.cfg.text.vocab_size > 16384 {
+            self.stream.synchronize()?;
+            let mut id_bytes = [0u8; 4];
+            self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+            Ok((i32::from_le_bytes(id_bytes) as u32, cached_tokens))
         } else {
-            self.argmax_row0()
+            Ok((self.argmax_row0()?, cached_tokens))
         }
+    }
+
+    fn launch_sample_rows_gpu(&self, rows: usize, out_tok_ptr: u64) -> Result<()> {
+        let mut samp = Ink2VocabRedArgs {
+            logits: self.scratch.d_logits.ptr(),
+            draft_logits: 0,
+            anchor_tok: 0,
+            part_vals: 0,
+            part_idxs: 0,
+            out_tok: out_tok_ptr,
+            temp_ptr: self.slot.d_sample_temps.ptr(),
+            rng_ptr: self.slot.d_sample_seeds.ptr(),
+            rows: rows as i32,
+            vocab_size: self.cfg.text.vocab_size as i32,
+            unpadded_vocab: self.cfg.text.unpadded_vocab_size as i32,
+            num_parts: 0,
+        };
+        self.launch_pdl("ink2_sample_rows_f32", [rows as u32, 1, 1], [256, 1, 1], &mut samp)
+    }
+
+    fn write_slot_sample_cfg(&self, cfg: &CudaSampleCfg) -> Result<()> {
+        let row = [cfg.temp, cfg.top_p, cfg.min_p, cfg.top_k as f32];
+        let rows = [row; MAX_SPEC_WIDTH];
+        self.slot.d_sample_temps.write_async(0, bytemuck::cast_slice(&rows), &self.stream)
     }
 
     pub(crate) fn launch_argmax_row0(&self) -> Result<()> {
@@ -2603,9 +2768,11 @@ impl InklingCuda {
             self.forward_post_embed_body(1, 0, true, true, false, true, 1)?;
             self.launch_argmax_row0()?;
         }
-        if let Some(mtp) = self.mtp.as_ref() {
+        if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
             mtp.commit_taps_device_body(&self.slot, &self.scratch.d_captured_taps, 1, true, mx_scr, &self.stream, &self.kernels)?;
+        } else {
+            self.commit_df2_taps(1, self.slot.mtp_pos_ptr(), 0)?;
         }
         Ok(())
     }
@@ -2622,7 +2789,7 @@ impl InklingCuda {
             self.slot.graph_decode_m1_taps = try_capture_graph(&self.stream, || self.decode_m1_taps_device_body())?;
         }
         self.slot.pos += 1;
-        if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+        if self.tracks_draft_position() {
             self.slot.mtp_len += 1;
         }
         self.stream.synchronize()?;
@@ -2631,6 +2798,101 @@ impl InklingCuda {
         Ok(i32::from_le_bytes(id_bytes) as u32)
     }
 
+    fn decode_m1_sample_device_body(&self) -> Result<()> {
+        let h = self.cfg.text.hidden_size;
+        let mut emb = Ink2EmbedArgs {
+            tokens: self.scratch.d_tokens.ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: 1,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
+        self.forward_post_embed_body(1, 0, true, true, false, false, 1)?;
+        self.launch_sample_rows_gpu(1, self.scratch.d_argmax_ids.ptr())
+    }
+
+    fn decode_m1_taps_sample_device_body(&self) -> Result<()> {
+        let h = self.cfg.text.hidden_size;
+        let mut emb = Ink2EmbedArgs {
+            tokens: self.slot.draft_toks_ptr(),
+            embed_w: self.weights.embed_w.ptr(),
+            norm_w: self.weights.embed_norm_w.ptr(),
+            out: self.scratch.d_partial.ptr(),
+            num_tokens: 1,
+            hidden: h as i32,
+            eps: self.cfg.text.rms_norm_eps,
+            _pad: 0,
+        };
+        self.launch("ink2_embed_lookup", [1, 1, 1], [256, 1, 1], &mut emb)?;
+        self.forward_post_embed_body(1, 0, true, true, false, true, 1)?;
+        self.launch_sample_rows_gpu(1, self.scratch.d_argmax_ids.ptr())?;
+        if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
+            let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
+            mtp.commit_taps_device_body(&self.slot, &self.scratch.d_captured_taps, 1, true, mx_scr, &self.stream, &self.kernels)?;
+        } else {
+            self.commit_df2_taps(1, self.slot.mtp_pos_ptr(), 0)?;
+        }
+        Ok(())
+    }
+
+    fn step_m1_taps_sampled(&mut self, tok: u32, seed: u64) -> Result<u32> {
+        let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, tok as i32];
+        self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
+        let seeds = [seed];
+        self.slot.d_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds), &self.stream)?;
+        if let Some(exec) = self.slot.graph_decode_m1_taps_sample.as_ref() {
+            exec.launch(&self.stream)?;
+        } else if !self.slot.decode_m1_taps_sample_warmed {
+            self.decode_m1_taps_sample_device_body()?;
+            self.slot.decode_m1_taps_sample_warmed = true;
+        } else {
+            self.slot.graph_decode_m1_taps_sample = try_capture_graph(&self.stream, || self.decode_m1_taps_sample_device_body())?;
+        }
+        self.slot.pos += 1;
+        if self.tracks_draft_position() {
+            self.slot.mtp_len += 1;
+        }
+        self.stream.synchronize()?;
+        let mut id_bytes = [0u8; 4];
+        self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+        Ok(i32::from_le_bytes(id_bytes) as u32)
+    }
+
+    fn step_m1_sampled_gpu(&mut self, tok: u32, pos: usize, seed: u64) -> Result<u32> {
+        if (tok as usize) >= self.cfg.text.vocab_size {
+            bail!("step_m1_sampled token id {tok} out of range (vocab_size={})", self.cfg.text.vocab_size);
+        }
+        if pos + 1 > self.slot.ctx_cap {
+            bail!("step_m1_sampled pos {pos} + 1 exceeds ctx {}", self.slot.ctx_cap);
+        }
+        if pos == 0 {
+            self.prefix_cache.valid = false;
+        }
+        self.ctx.bind()?;
+        let tok_i32 = tok as i32;
+        let pos_i32 = pos as i32;
+        let seeds = [seed];
+        self.scratch.d_tokens.write_async(0, &tok_i32.to_le_bytes(), &self.stream)?;
+        self.slot.d_round_io.write_async(0, &pos_i32.to_le_bytes(), &self.stream)?;
+        self.slot.d_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds), &self.stream)?;
+        if let Some(exec) = self.slot.graph_decode_m1_sample.as_ref() {
+            exec.launch(&self.stream)?;
+        } else if !self.slot.decode_m1_sample_warmed {
+            self.decode_m1_sample_device_body()?;
+            self.slot.decode_m1_sample_warmed = true;
+        } else {
+            self.slot.graph_decode_m1_sample = try_capture_graph(&self.stream, || self.decode_m1_sample_device_body())?;
+        }
+        self.slot.pos = pos + 1;
+        self.stream.synchronize()?;
+        let mut id_bytes = [0u8; 4];
+        self.scratch.d_argmax_ids.read(0, &mut id_bytes)?;
+        Ok(i32::from_le_bytes(id_bytes) as u32)
+    }
     /// CUDA-graphed single-token greedy decode step (`m = 1`).
     pub fn step_m1(&mut self, tok: u32, pos: usize) -> Result<u32> {
         if (tok as usize) >= self.cfg.text.vocab_size {
@@ -2685,17 +2947,20 @@ impl InklingCuda {
         Ok(out)
     }
 
-    /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens=0)`.
+    /// Single-pass evaluation returning `(softcapped_final_logits[..unpadded_vocab_size], cached_tokens)`.
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
         self.reset()?;
-        if ids.len() > 1 {
-            let _ = self.prefill(&ids[..ids.len() - 1], false)?;
-        }
-        let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], ids.len() - 1, false)?;
-        Ok((logits, 0))
+        self.prefill_logits(ids, false)
+    }
+
+    fn prefill_logits(&mut self, ids: &[u32], capture: bool) -> Result<(Vec<f32>, usize)> {
+        let (&last, prefix) = ids.split_last().expect("nonempty prompt");
+        let cached = if prefix.is_empty() { 0 } else { self.prefill_with_stats(prefix, capture)?.1 };
+        let (_, logits) = self.step_logits_inner(last, self.slot.pos, capture)?;
+        Ok((logits, cached))
     }
 
     fn step_logits_inner(&mut self, tok: u32, pos: usize, capture_taps: bool) -> Result<(u32, Vec<f32>)> {
@@ -2729,9 +2994,12 @@ impl InklingCuda {
         self.forward_post_embed_body(1, pos, true, true, false, cap_taps, 1)?;
         self.slot.pos = pos + 1;
         if cap_taps {
-            if let Some(mtp) = self.mtp.as_ref() {
+            if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
                 let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
                 mtp.commit_taps(&mut self.slot, &self.scratch.d_captured_taps, 1, mx_scr, &self.stream, &self.kernels)?;
+            } else {
+                self.commit_df2_taps(1, 0, 0)?;
+                self.slot.mtp_len += 1;
             }
         }
         let pred = self.argmax_row0()?;
@@ -2747,11 +3015,13 @@ impl InklingCuda {
         self.slot.graph_spec_round = None;
         self.slot.graph_propose = None;
         self.slot.graph_round_w = std::array::from_fn(|_| None);
+        self.slot.graph_round_w_sample = std::array::from_fn(|_| None);
         self.slot.spec_round_warmed = false;
         self.slot.propose_warmed = false;
         self.slot.round_w_warmed = [false; MAX_SPEC_WIDTH];
+        self.slot.round_w_sample_warmed = [false; MAX_SPEC_WIDTH];
         self.prefix_cache.valid = false;
-        if let Some(mtp) = self.mtp.as_mut() {
+        if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_mut() {
             mtp.perturb_for_test(&self.ctx, favored)?;
         }
         Ok(())
@@ -2843,14 +3113,17 @@ impl InklingCuda {
             }
         }
         while out.len() < max_new && self.slot.pos < self.slot.ctx_cap {
-            let pos = self.slot.pos;
-            anchor = self.step_m1(anchor, pos)?;
+            anchor = self.step_m1_taps(anchor)?;
             out.push(anchor);
         }
         Ok((out, stats))
     }
 
     fn verify_bs_device_body(&self, width: usize, max_bs: usize) -> Result<()> {
+        self.verify_bs_device_body_ex(width, max_bs, false)
+    }
+
+    fn verify_bs_device_body_ex(&self, width: usize, max_bs: usize, sampled: bool) -> Result<()> {
         let h = self.cfg.text.hidden_size;
         let v = self.cfg.text.vocab_size;
         let n_unpad = self.cfg.text.unpadded_vocab_size;
@@ -2866,6 +3139,10 @@ impl InklingCuda {
             _pad: 0,
         };
         self.launch("ink2_embed_lookup", [width as u32, 1, 1], [256, 1, 1], &mut emb)?;
+        if sampled {
+            self.forward_post_embed_body(width, 0, true, false, true, true, width)?;
+            return self.launch_sample_rows_gpu(width, self.slot.spec_argmax_ptr(max_bs));
+        }
         if v > 16384 && width <= MAX_SPEC_WIDTH {
             return self.forward_post_embed_body_ex(
                 width,
@@ -2897,14 +3174,69 @@ impl InklingCuda {
         self.launch("ink2_argmax_stage2", [width as u32, 1, 1], [64, 1, 1], &mut vra)
     }
 
-    fn propose_only_device_body(&self) -> Result<()> {
-        self.mtp.as_ref().unwrap().propose_device_body(
-            &self.slot,
-            &self.weights,
-            self.cfg.text.rms_norm_eps,
+    fn tracks_draft_position(&self) -> bool {
+        match &self.mtp {
+            Some(InklingDraft::DFlash2 { .. }) => true,
+            Some(InklingDraft::DSpark(_)) => !self.slot.mtp_layers.is_empty(),
+            None => false,
+        }
+    }
+
+    fn commit_df2_taps(&self, rows: usize, d_pos: u64, d_count: u64) -> Result<()> {
+        let Some(InklingDraft::DFlash2 { model, packed_taps }) = &self.mtp else {
+            return Ok(());
+        };
+        let keep = rows.min(model.cfg.sliding_window);
+        let skip = rows - keep;
+        let h = model.cfg.hidden_size;
+        let n_taps = model.cfg.target_layer_ids.len();
+        let mut pack = Ink2MtpMixArgs {
+            out: packed_taps.ptr(),
+            tokens: keep as i32,
+            num_taps: n_taps as i32,
+            hidden: h as i32,
+            ..Default::default()
+        };
+        for (dst, src) in pack.taps.iter_mut().zip(&self.scratch.d_captured_taps) {
+            *dst = src.ptr() + (skip * h * 2) as u64;
+        }
+        self.launch_pdl("ink2_df2_pack_taps", [keep as u32, n_taps as u32, 1], [256, 1, 1], &mut pack)?;
+        model.commit_ctx_async(
             &self.stream,
             &self.kernels,
+            packed_taps.ptr(),
+            keep,
+            self.slot.mtp_len + skip,
+            d_pos,
+            d_count,
+            None,
         )
+    }
+
+    fn propose_only_device_body(&self) -> Result<()> {
+        match self.mtp.as_ref().unwrap() {
+            InklingDraft::DSpark(mtp) => mtp.propose_device_body(
+                &self.slot,
+                &self.weights,
+                self.cfg.text.rms_norm_eps,
+                &self.stream,
+                &self.kernels,
+            ),
+            InklingDraft::DFlash2 { model, .. } => model.propose_block8_batch_async(
+                &self.stream,
+                &self.kernels,
+                self.weights.embed_w.ptr(),
+                &self.weights.unembed_w,
+                1,
+                self.slot.pos_ptr(),
+                self.slot.draft_toks_ptr(),
+                0,
+                self.slot.draft_toks_ptr(),
+                self.slot.draft_confs_ptr(model.cfg.block_size),
+                Some((self.weights.embed_norm_w.ptr(), self.cfg.text.rms_norm_eps)),
+                None,
+            ),
+        }
     }
 
     fn spec_round_device_body(&self, bs: usize) -> Result<()> {
@@ -2912,9 +3244,9 @@ impl InklingCuda {
         self.verify_bs_device_body(bs, bs)
     }
 
-    fn pipelined_spec_round_body(&self, width: usize, bs: usize) -> Result<()> {
+    fn pipelined_spec_round_body(&self, width: usize, bs: usize, sampled: bool) -> Result<()> {
         let io_cap = bs.max(MAX_SPEC_WIDTH);
-        self.verify_bs_device_body(width, io_cap)?;
+        self.verify_bs_device_body_ex(width, io_cap, sampled)?;
         let mut sa = Ink2SpecAcceptArgs {
             round_io: self.slot.d_round_io.ptr(),
             bs: io_cap as i32,
@@ -2941,7 +3273,7 @@ impl InklingCuda {
             &mut sc,
         )?;
 
-        if let Some(mtp) = self.mtp.as_ref() {
+        if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
             mtp.commit_taps_device_body_ex(
                 &self.slot,
@@ -2953,6 +3285,8 @@ impl InklingCuda {
                 &self.stream,
                 &self.kernels,
             )?;
+        } else {
+            self.commit_df2_taps(width, self.slot.pos_ptr(), self.slot.spec_emitted_ptr(bs))?;
         }
         self.propose_only_device_body()
     }
@@ -2976,7 +3310,7 @@ impl InklingCuda {
             [256, 1, 1],
             &mut sc,
         )?;
-        if let Some(mtp) = self.mtp.as_ref() {
+        if let Some(InklingDraft::DSpark(mtp)) = self.mtp.as_ref() {
             let mx_scr = Some((self.scratch.d_xq.ptr(), self.scratch.d_xs.ptr()));
             mtp.commit_taps_device_body(
                 &self.slot,
@@ -2987,6 +3321,9 @@ impl InklingCuda {
                 &self.stream,
                 &self.kernels,
             )?;
+        } else {
+            let d_pos = if use_mtp_pos_ptr { self.slot.mtp_pos_ptr() } else { 0 };
+            self.commit_df2_taps(committed, d_pos, 0)?;
         }
         Ok(())
     }
@@ -2996,7 +3333,10 @@ impl InklingCuda {
             return Ok(());
         }
         let can_graph = (1..=8).contains(&committed)
-            && self.mtp.as_ref().is_none_or(|m| m.can_graph_commit(committed));
+            && match &self.mtp {
+                Some(InklingDraft::DSpark(m)) => m.can_graph_commit(committed),
+                _ => true,
+            };
         if can_graph {
             let idx = committed - 1;
             if let Some(exec) = self.slot.graph_commit[idx].as_ref() {
@@ -3010,14 +3350,14 @@ impl InklingCuda {
                 })?;
             }
             self.slot.pos += committed;
-            if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+            if self.tracks_draft_position() {
                 self.slot.mtp_len += committed;
             }
             return Ok(());
         }
         self.commit_verify_round_device_body(committed, false)?;
         self.slot.pos += committed;
-        if self.mtp.is_some() && !self.slot.mtp_layers.is_empty() {
+        if self.tracks_draft_position() {
             self.slot.mtp_len += committed;
         }
         Ok(())
@@ -3043,21 +3383,31 @@ impl InklingCuda {
         if self.slot.pos + ids.len() > self.slot.ctx_cap {
             bail!("prompt pos {} + len {} exceeds ctx {}", self.slot.pos, ids.len(), self.slot.ctx_cap);
         }
-        let greedy = sample.is_none_or(|(sc, _)| sc.temp <= 0.0);
-        let use_spec = greedy && self.mtp.is_some() && self.slot.mtp_len == self.slot.pos;
+        let sampling = sample.filter(|(sc, _)| sc.temp > 0.0);
+        let greedy = sampling.is_none();
+        let gpu_sample = sampling.is_some() && self.tp_ep.is_none();
+        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
+        let use_spec = self.mtp.is_some()
+            && self.slot.mtp_len == self.slot.pos
+            && (greedy
+                || (gpu_sample
+                    && self.opts.adaptive_spec
+                    && max_new > 1
+                    && self.slot.pos + ids.len() + 2 * bs <= self.slot.ctx_cap));
         let mut rng = sample.map_or(1u64, |(_, seed)| seed.max(1));
 
         let t_pre = std::time::Instant::now();
-        let mut anchor = if greedy {
-            self.prefill(ids, use_spec)?
+        let (mut anchor, cached_tokens) = if greedy {
+            self.prefill_with_stats(ids, use_spec)?
+        } else if let Some((sc, base_seed)) = sampling.filter(|_| gpu_sample) {
+            self.ctx.bind()?;
+            self.write_slot_sample_cfg(sc)?;
+            self.prefill_with_stats_ex(ids, use_spec, Some(crate::host::inkling_sample_seed(base_seed, 0)))?
         } else {
-            if ids.len() > 1 {
-                let _ = self.prefill(&ids[..ids.len() - 1], false)?;
-            }
-            let pos = self.slot.pos;
-            let (_, logits) = self.step_logits_inner(ids[ids.len() - 1], pos, false)?;
-            sample_host_logits(&logits, sample.unwrap().0, &mut rng)
+            let (logits, cached) = self.prefill_logits(ids, false)?;
+            (sample_host_logits(&logits, sample.unwrap().0, &mut rng), cached)
         };
+        stats.cached_tokens = cached_tokens;
         stats.prefill_secs = t_pre.elapsed().as_secs_f64();
 
         let mut out = Vec::with_capacity(max_new);
@@ -3066,15 +3416,12 @@ impl InklingCuda {
             return Ok((out, stats));
         }
 
-        let bs = self.cfg.mtp.as_ref().map_or(8, |m| m.block_size);
         let gamma = bs.saturating_sub(1);
         let adaptive_spec = self.opts.adaptive_spec && bs == 8;
 
         if use_spec && adaptive_spec && max_new > 1 && self.slot.pos + bs <= self.slot.ctx_cap && (anchor as usize) < self.cfg.text.unpadded_vocab_size {
             self.ctx.bind()?;
-            if let Some(mtp) = self.mtp.as_mut() {
-                mtp.note_tokens_async(std::slice::from_ref(&anchor), &self.weights, &self.stream, &self.kernels)?;
-            }
+            self.note_draft_tokens(false, std::slice::from_ref(&anchor))?;
             let hdr = [self.slot.pos as i32, self.slot.mtp_len as i32, anchor as i32];
             self.slot.d_round_io.write_async(0, bytemuck::cast_slice(&hdr), &self.stream)?;
             let t_d0 = std::time::Instant::now();
@@ -3101,7 +3448,8 @@ impl InklingCuda {
             for (j, c) in init_io[2 * io_cap * 4..(2 * io_cap + gamma) * 4].chunks_exact(4).enumerate() {
                 confs[j] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
-            let mut calibration = SpecCalibration::new(self.cfg.text.vocab_size > 65_536);
+            let uses_shortlist = matches!(self.mtp, Some(InklingDraft::DSpark(_))) && self.cfg.text.vocab_size > 65_536;
+            let mut calibration = SpecCalibration::new(uses_shortlist);
             let use_pld = env_flag("INK_PLD");
             let use_w16 = !env_flag("INK_NO_W16");
             let unpadded_v = self.cfg.text.unpadded_vocab_size;
@@ -3117,13 +3465,17 @@ impl InklingCuda {
                 let rem_ctx = self.slot.ctx_cap - self.slot.pos;
                 if rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= unpadded_v {
                     let t_v = std::time::Instant::now();
-                    let pos = self.slot.pos;
-                    let tok = self.step_m1(anchor, pos)?;
+                    let tok = if let Some((_, base_seed)) = sampling {
+                        self.step_m1_taps_sampled(anchor, crate::host::inkling_sample_seed(base_seed, out.len()))?
+                    } else {
+                        self.step_m1_taps(anchor)?
+                    };
                     stats.verify_secs += t_v.elapsed().as_secs_f64();
                     out.push(tok);
                     let prev_len = ctx_hist.len();
                     ctx_hist.push(tok);
                     sfx_index.ingest_from(&ctx_hist, prev_len);
+                    self.note_draft_tokens(false, std::slice::from_ref(&tok))?;
                     if !sink(tok) {
                         break;
                     }
@@ -3173,7 +3525,7 @@ impl InklingCuda {
                     }
                 }
                 w_hist[w.min(MAX_SPEC_WIDTH)] += 1;
-                if env_flag("INK_PROSE_BURST") && self.cfg.text.vocab_size > 10_000 && w == 1 && confs[0] < 0.08 && rem_toks >= 4 && rem_ctx >= bs + 4 {
+                if greedy && env_flag("INK_PROSE_BURST") && self.cfg.text.vocab_size > 10_000 && w == 1 && confs[0] < 0.08 && rem_toks >= 4 && rem_ctx >= bs + 4 {
                     let mut burst_stopped = false;
                     let mut burst_toks = [0u32; 4];
                     let mut burst_len = 0usize;
@@ -3194,9 +3546,7 @@ impl InklingCuda {
                         }
                     }
                     stats.verify_secs += t_b.elapsed().as_secs_f64();
-                    if let Some(mtp) = self.mtp.as_mut() {
-                        mtp.note_tokens_async(&burst_toks[..burst_len], &self.weights, &self.stream, &self.kernels)?;
-                    }
+                    self.note_draft_tokens(false, &burst_toks[..burst_len])?;
                     if burst_stopped {
                         break;
                     }
@@ -3237,13 +3587,27 @@ impl InklingCuda {
                     }
                 }
                 let t_v = std::time::Instant::now();
-                if let Some(exec) = self.slot.graph_round_w[w_idx].as_ref() {
+                if let Some((_, base_seed)) = sampling {
+                    let mut seeds = [0u64; MAX_SPEC_WIDTH];
+                    for (i, s) in seeds[..w].iter_mut().enumerate() {
+                        *s = crate::host::inkling_sample_seed(base_seed, out.len() + i);
+                    }
+                    self.slot.d_sample_seeds.write_async(0, bytemuck::cast_slice(&seeds[..w]), &self.stream)?;
+                    if let Some(exec) = self.slot.graph_round_w_sample[w_idx].as_ref() {
+                        exec.launch(&self.stream)?;
+                    } else if !self.slot.round_w_sample_warmed[w_idx] {
+                        self.pipelined_spec_round_body(w, bs, true)?;
+                        self.slot.round_w_sample_warmed[w_idx] = true;
+                    } else {
+                        self.slot.graph_round_w_sample[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, true))?;
+                    }
+                } else if let Some(exec) = self.slot.graph_round_w[w_idx].as_ref() {
                     exec.launch(&self.stream)?;
                 } else if !self.slot.round_w_warmed[w_idx] {
-                    self.pipelined_spec_round_body(w, bs)?;
+                    self.pipelined_spec_round_body(w, bs, false)?;
                     self.slot.round_w_warmed[w_idx] = true;
                 } else {
-                    self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs))?;
+                    self.slot.graph_round_w[w_idx] = try_capture_graph(&self.stream, || self.pipelined_spec_round_body(w, bs, false))?;
                 }
                 self.stream.synchronize()?;
                 stats.verify_secs += t_v.elapsed().as_secs_f64();
@@ -3276,7 +3640,7 @@ impl InklingCuda {
                 stats.drafted += w - 1;
                 stats.accepted += n_acc;
                 self.slot.pos += emitted;
-                if !self.slot.mtp_layers.is_empty() {
+                if self.tracks_draft_position() {
                     self.slot.mtp_len += emitted;
                 }
 
@@ -3288,9 +3652,7 @@ impl InklingCuda {
                 let prev_hist_len = ctx_hist.len();
                 ctx_hist.extend_from_slice(&emitted_toks[..emitted]);
                 sfx_index.ingest_from(&ctx_hist, prev_hist_len);
-                if let Some(mtp) = self.mtp.as_mut() {
-                    mtp.note_tokens_async(&emitted_toks[..emitted], &self.weights, &self.stream, &self.kernels)?;
-                }
+                self.note_draft_tokens(false, &emitted_toks[..emitted])?;
 
                 let mut stopped = false;
                 for &t in &emitted_toks[..emitted] {
@@ -3328,8 +3690,12 @@ impl InklingCuda {
             if !use_spec || rem_toks <= 1 || rem_ctx < bs || (anchor as usize) >= self.cfg.text.unpadded_vocab_size {
                 let t_v = std::time::Instant::now();
                 let pos = self.slot.pos;
-                let tok = if greedy {
+                let tok = if use_spec {
+                    self.step_m1_taps(anchor)?
+                } else if greedy {
                     self.step_m1(anchor, pos)?
+                } else if let Some((_, base_seed)) = sampling.filter(|_| gpu_sample) {
+                    self.step_m1_sampled_gpu(anchor, pos, crate::host::inkling_sample_seed(base_seed, out.len()))?
                 } else {
                     let (_, logits) = self.step_logits_inner(anchor, pos, false)?;
                     sample_host_logits(&logits, sample.unwrap().0, &mut rng)
@@ -4535,15 +4901,16 @@ impl InklingCuda {
                     &mut gqa,
                 )?;
             }
-        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows == 1 && !is_local && !is_mslot_dec && (use_pos_ptr || start_pos >= 256) {
-            // 8-warp SIMT GQA-3 Split-KV (`8 KV heads x 32 splits = 256 CTAs x 8 warps = 2,048 warps`!)
-            // Saturates 170-SM RTX 5090 GDDR7 on 4K–32K global decode (eliminating 2-warp TC under-occupancy!)
+        } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && !is_local && !is_mslot_dec
+            && (use_pos_ptr || start_pos >= 256)
+            && (n_rows == 1 || (self.match_decode_gqa && save_verify_conv))
+        {
             let num_splits: u32 = if self.kernels.sm_count >= 128 { 32 } else { 16 };
             gqa.k_conv = self.scratch.d_attn_splitk.ptr();
             gqa.v_conv = 0;
             gqa._pad = 0x20000 | (num_splits as i32);
-            self.launch_pdl("ink2_gqa_decode_g3_splitk", [1, t_cfg.num_key_value_heads as u32, num_splits], [256, 1, 1], &mut gqa)?;
-            self.launch_pdl("ink2_gqa_splitk_reduce", [1, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
+            self.launch_pdl("ink2_gqa_decode_g3_splitk", [n_rows as u32, t_cfg.num_key_value_heads as u32, num_splits], [256, 1, 1], &mut gqa)?;
+            self.launch_pdl("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
         } else if fast_gqa && group == 3 && t_cfg.d_rel <= 16 && n_rows * group <= 96 && !is_mslot_dec && (use_pos_ptr || start_pos + n_rows >= 256) {
             let num_splits: u32 = if is_local {
                 16
@@ -4552,8 +4919,9 @@ impl InklingCuda {
             } else {
                 16
             };
-            let inline_gqa = n_rows <= 8 && env_flag("INK_INLINE_GQA");
-            let gqa_blk: u32 = if n_rows * group <= 32 {
+            let per_row = self.match_decode_gqa && is_local && save_verify_conv && n_rows > 1;
+            let inline_gqa = !per_row && n_rows <= 8 && env_flag("INK_INLINE_GQA");
+            let gqa_blk: u32 = if per_row || n_rows * group <= 32 {
                 64
             } else if n_rows * group <= 64 {
                 128
@@ -4566,8 +4934,9 @@ impl InklingCuda {
             } else {
                 0
             };
-            gqa._pad = num_splits as i32;
-            self.launch_pdl("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, 1], [gqa_blk, 1, 1], &mut gqa)?;
+            gqa._pad = num_splits as i32 | if per_row { 0x40000 } else { 0 };
+            let slices = if per_row { n_rows as u32 } else { 1 };
+            self.launch_pdl("ink2_gqa_verify_tc_splitk", [t_cfg.num_key_value_heads as u32, num_splits, slices], [gqa_blk, 1, 1], &mut gqa)?;
             if !inline_gqa {
                 self.launch_pdl("ink2_gqa_splitk_reduce", [n_rows as u32, t_cfg.num_attention_heads as u32, 1], [128, 1, 1], &mut gqa)?;
             }
@@ -5383,6 +5752,7 @@ fn kernel_supports_pdl(name: &str) -> bool {
             | "ink2_mxfp8_combine_partials"
             | "ink2_moe_pack_b_tc"
             | "ink2_moe_prep_fused"
+            | "ink2_df2_pack_taps"
             | "ink2_mtp_mix_rmsnorm"
             | "ink2_mtp_rope1d_qknorm"
             | "ink2_mtp_gqa_block_splitk"
@@ -5904,4 +6274,48 @@ pub fn pick_adaptive_verify_width(confs: &[f32], rem_toks: usize, rem_ctx: usize
         }
     }
     best
+}
+
+#[cfg(test)]
+#[test]
+fn gqa3_verification_matches_single_step_taps() -> Result<()> {
+    if !crate::runtime::has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    if dev.sm()? != Sm::Sm121a {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut cfg = crate::toy_ckpt::toy_inkling2_config(true, true);
+    cfg.text.num_attention_heads = 3 * cfg.text.num_key_value_heads;
+    cfg.text.swa_num_attention_heads = cfg.text.num_attention_heads;
+    cfg.text.loop_config.as_mut().unwrap().gate_rank = 64;
+    crate::toy_ckpt::write_toy_checkpoint_with_cfg(dir.path(), &cfg)?;
+    let mut runner = InklingCuda::open(dir.path(), 256, 64, true)?;
+
+    let prompt: Vec<u32> = (0..(cfg.text.sliding_window_size - cfg.text.sconv_kernel_size) as u32).collect();
+    let inputs: Vec<u32> = (0..MAX_SPEC_WIDTH as u32).collect();
+    runner.prefill(&prompt, true)?;
+    let mut io = vec![runner.slot.pos as u32, runner.slot.mtp_len as u32];
+    io.extend_from_slice(&inputs);
+    runner.slot.d_round_io.write_async(0, bytemuck::cast_slice(&io), &runner.stream)?;
+    runner.verify_bs_device_body(inputs.len(), MAX_SPEC_WIDTH)?;
+    runner.stream.synchronize()?;
+    let verified = (0..inputs.len())
+        .map(|row| runner.debug_read_captured_taps(row))
+        .collect::<Result<Vec<_>>>()?;
+
+    runner.reset()?;
+    runner.prefill(&prompt, true)?;
+    for (row, token) in inputs.into_iter().enumerate() {
+        runner.step_m1_taps(token)?;
+        let single = runner.debug_read_captured_taps(0)?;
+        for (tap, (a, b)) in single.iter().zip(&verified[row]).enumerate() {
+            if let Some(col) = a.iter().zip(b).position(|(x, y)| x.to_bits() != y.to_bits()) {
+                bail!("GQA-3 mismatch at row {row} tap {tap} column {col}: {} vs {}", a[col], b[col]);
+            }
+        }
+    }
+    Ok(())
 }

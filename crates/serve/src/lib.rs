@@ -15,6 +15,31 @@ pub mod qwen4_chat;
 pub mod responses;
 
 #[cfg(feature = "cuda")]
+fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
+    let params = cuda::CudaSampleCfg {
+        temp: cfg.temp,
+        top_k: cfg.top_k as usize,
+        top_p: cfg.top_p,
+        min_p: cfg.min_p,
+    };
+    (params, seed)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+fn cuda_request_keeps_sampling_parameters_and_seed() {
+    let cfg = SampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.05 };
+    for seed in [0, 37, u64::MAX] {
+        let (params, first) = cuda_sample(&cfg, seed);
+        assert_eq!(first, seed);
+        assert_eq!(params.temp, cfg.temp);
+        assert_eq!(params.top_k, cfg.top_k as usize);
+        assert_eq!(params.top_p, cfg.top_p);
+        assert_eq!(params.min_p, cfg.min_p);
+    }
+}
+
+#[cfg(feature = "cuda")]
 pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
@@ -102,13 +127,15 @@ impl CudaGraph {
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => Ok(0),
+            Self::Qwen4Hf(r) => r.prime_prefix(prefix),
+            Self::Qwen4HfTp2(_) => Ok(0),
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
+            Self::Qwen4Hf(r) => r.last_prefix_hit(),
+            Self::Qwen4HfTp2(_) => 0,
         }
     }
     pub fn chat_stream(
@@ -118,13 +145,23 @@ impl CudaGraph {
         sample: Option<(&cuda::CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<cuda::CudaSpecStats> {
+        self.chat_stream_with_prediction(ids, max_new, sample, None, &[], sink)
+    }
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&cuda::CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<cuda::CudaSpecStats> {
         let max_new = max_new.min(self.slot_ctx_cap());
         match self {
-            Self::Engine(r) => r.chat_stream(ids, max_new, sample, sink).map(|(_, st)| st),
-            Self::Qwen4Hf(r) => {
-                r.reset()?;
-                r.generate_stream(ids, max_new, sample, sink)
-            }
+            Self::Engine(r) => r
+                .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
+            Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Qwen4HfTp2(r) => {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
@@ -148,7 +185,7 @@ impl CudaGraph {
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
-            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
         }
     }
@@ -560,7 +597,7 @@ impl Engine {
                 let eff_chunk = chunk.unwrap_or(if auto_long { 1024 } else { 3072 });
                 let runner = cuda::CudaEngine::open_auto(
                     model,
-                    None,
+                    draft_path,
                     ctx_usize,
                     eff_chunk,
                     opts,
@@ -606,12 +643,12 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
-                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35") || !cfg!(feature = "vulkan") || tp_size > 1 {
+                if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let is_qwen4 = arch == "qwen4exp";
                     let is_flint = arch == "flint";
-                    let is_qwen35 = arch == "qwen35";
+                    let is_qwen35 = matches!(arch, "qwen35" | "qwen35moe");
                     drop(g);
                     let ctx_usize = ctx as usize;
                     let pp_size = std::env::var("LUNATIC_PP")
@@ -1290,7 +1327,7 @@ impl Engine {
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
         } else if self.is_flint() {
-            Self::render_chat_flint(system, messages)
+            Self::render_chat_flint_effort(system, messages, reasoning_effort)
         } else {
             Self::render_chat_effort(system, messages, reasoning_effort)
         }
@@ -1332,7 +1369,6 @@ impl Engine {
         let max_new = max_new.min(self.max_model_len as usize);
         let _ = (prediction_tokens, shadow_views);
         let mut count = 0usize;
-        let mut cached = 0usize;
         let mut s = |t: u32| -> bool {
             count += 1;
             sink(t)
@@ -1340,9 +1376,10 @@ impl Engine {
         let _ = (ids, max_new, sample, &mut s);
         #[allow(unreachable_code)]
         {
-            match &mut self.backend {
+            let cached = match &mut self.backend {
                 #[cfg(feature = "vulkan")]
                 Backend::Vulkan { g, sc, gpu, graph, .. } => {
+                    let mut cached = 0usize;
                     match graph {
                         ModelGraph::Qwen(_, qg) => {
                             qg.reset_state(gpu)?;
@@ -1454,27 +1491,41 @@ impl Engine {
                         }
                     }
                     let _ = sc;
+                    cached
                 }
                 #[cfg(feature = "cuda")]
                 Backend::Cuda(runner) => {
-                    let cuda_sc = sample.map(|(sc, seed)| {
-                        (
-                            cuda::CudaSampleCfg {
-                                temp: sc.temp,
-                                top_k: sc.top_k as usize,
-                                top_p: sc.top_p,
-                                min_p: sc.min_p,
-                            },
-                            seed,
-                        )
-                    });
+                    let cuda_sc = sample.map(|(cfg, seed)| cuda_sample(cfg, seed));
                     let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                    let _ = runner.chat_stream(ids, max_new, sc_ref, &mut s)?;
-                    cached = runner.last_prefix_hit();
+                    let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                    let mut auto_views: Vec<Vec<u32>> = Vec::new();
+                    let eff_views: &[Vec<u32>] = if greedy && model::suffix::suffix_enabled() {
+                        if shadow_views.is_empty() && ids.len() >= 32 {
+                            if let Ok(txt) = self.tok.decode(ids) {
+                                auto_views = model::suffix::build_shadow_texts(&txt)
+                                    .into_iter()
+                                    .filter_map(|s| self.tok.encode(&s).ok())
+                                    .collect();
+                            }
+                            &auto_views
+                        } else {
+                            shadow_views
+                        }
+                    } else {
+                        &[]
+                    };
+                    let eff_pred = if greedy && model::suffix::suffix_enabled() {
+                        prediction_tokens
+                    } else {
+                        None
+                    };
+                    runner
+                        .chat_stream_with_prediction(ids, max_new, sc_ref, eff_pred, eff_views, &mut s)?
+                        .cached_tokens
                 }
                 #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
                 _ => unreachable!(),
-            }
+            };
             Ok((count, cached))
         }
     }
@@ -1514,6 +1565,14 @@ impl Engine {
     }
 
     pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
+        Self::render_chat_flint_effort(system, messages, None)
+    }
+
+    pub fn render_chat_flint_effort(
+        system: Option<&str>,
+        messages: &[(String, String)],
+        reasoning_effort: Option<&str>,
+    ) -> String {
         let mut s = String::new();
         if let Some(sys) = system {
             s.push_str("<|system|>");
@@ -1529,6 +1588,12 @@ impl Engine {
             }
         }
         s.push_str("<|assistant|>");
+        if matches!(
+            reasoning_effort.map(str::trim),
+            Some("none") | Some("off") | Some("0") | Some("0.0")
+        ) {
+            s.push_str("<think></think>");
+        }
         s
     }
 
@@ -2056,22 +2121,9 @@ pub fn drain_generation_queue(
                         }
                     }
                     if ok {
-                        let admit_samples: Vec<Option<(cuda::CudaSampleCfg, u64)>> = to_admit
+                        let admit_samples: Vec<_> = to_admit
                             .iter()
-                            .enumerate()
-                            .map(|(idx, (sl, r))| {
-                                r.sample.as_ref().map(|(c, seed)| {
-                                    (
-                                        cuda::CudaSampleCfg {
-                                            temp: c.temp,
-                                            top_k: c.top_k as usize,
-                                            top_p: c.top_p,
-                                            min_p: c.min_p,
-                                        },
-                                        seed.wrapping_add(((*sl as u64 + 1) ^ (idx as u64 * 0x9E37_79B9)).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
-                                    )
-                                })
-                            })
+                            .map(|(_, r)| r.sample.as_ref().map(|(cfg, seed)| cuda_sample(cfg, *seed)))
                             .collect();
                         let prefill_res = {
                             let req_views: Vec<(usize, &[u32], Option<(cuda::CudaSampleCfg, u64)>)> = to_admit

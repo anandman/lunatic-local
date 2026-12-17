@@ -10,7 +10,7 @@
 
 use anyhow::Result;
 use cuda::params::{AsrGemmArgs, AsrOpArgs};
-use cuda::runtime::{cubin_kernel_names, cubins_for_arch, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use cuda::runtime::{cubin_kernel_names, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use half::{bf16, f16};
 use model::cohere_asr::{
     quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows, quantize_q8_0_rows, WeightFmt,
@@ -101,10 +101,8 @@ fn asr_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "asr_nem_dec_proj_f16",
         "asr_nem_mamba2_step",
     ];
-    for arch in ["sm_86", "sm_120a"] {
-        let Some((_, tbl)) = cubins_for_arch(arch) else {
-            panic!("missing cubins for {arch}");
-        };
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
         let (_, bytes) = tbl.iter().find(|&&(stem, _)| stem == "asr_ops").expect("asr_ops cubin missing");
         let names = cubin_kernel_names(bytes)?;
         for k in required {

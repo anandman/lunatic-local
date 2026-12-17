@@ -7,7 +7,7 @@ use crate::qwen35::Qwen35Cuda;
 use crate::qwen4::{PleModePref, Qwen4Cuda, Qwen4PpBundle, TpDraftSync};
 use crate::qwen4_runner::Qwen4Cuda as Qwen4HfCuda;
 use crate::runner::{sample_host_logits, CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
-use crate::runtime::{Context, Device, Sm};
+use crate::runtime::{Device, Sm};
 use crate::tp::{resolve_pp_tp_devices, resolve_tp_devices, PpLink, PpPleComm, Tp2Comm, TpTransportMode};
 use anyhow::{bail, Context as _, Result};
 use std::path::Path;
@@ -806,7 +806,7 @@ impl Tp2Qwen35 {
                         Q35Rank1Cmd::RestorePrefixOrReset { prompt, need_mtp } => {
                             rank1.restore_prefix_or_reset(&prompt, need_mtp).map(|_| Q35Rank1Ack::Ok)
                         }
-                        Q35Rank1Cmd::SavePrefixCkpt => rank1.save_prefix_ckpt().map(|()| Q35Rank1Ack::Ok),
+                        Q35Rank1Cmd::SavePrefixCkpt => rank1.save_generation_prefix().map(|()| Q35Rank1Ack::Ok),
                         Q35Rank1Cmd::ReadLocalLogits => rank1.read_local_logits().map(Q35Rank1Ack::Logits),
                         Q35Rank1Cmd::GenerateGreedy { ids, max_new, gate } => {
                             let mut seq = 0u64;
@@ -896,7 +896,7 @@ impl Tp2Qwen35 {
         let logits0 = self.read_full_logits()?;
         let mut next_tok = sample_host_logits(&logits0, cfg, &mut rng);
         self.cmd_tx.send(Q35Rank1Cmd::SavePrefixCkpt)?;
-        let _ = self.rank0.save_prefix_ckpt();
+        let _ = self.rank0.save_generation_prefix();
         let _ = self.wait_ok();
         stats.prefill_secs = t0.elapsed().as_secs_f64();
 
@@ -918,7 +918,7 @@ impl Tp2Qwen35 {
             pos += 1;
         }
         self.cmd_tx.send(Q35Rank1Cmd::SavePrefixCkpt)?;
-        let _ = self.rank0.save_prefix_ckpt();
+        let _ = self.rank0.save_generation_prefix();
         let _ = self.wait_ok();
         Ok(stats)
     }
@@ -1567,15 +1567,12 @@ impl CudaEngine {
         if model_path.is_dir() {
             if tp_size == 1 {
                 let d0 = devs[0];
-                if d0.ordinal() == 0 {
-                    return Ok(Self::InklingTp1(InklingCuda::open_with_slots(
-                        model_path, ctx_len, chunk, opts, n_slots,
-                    )?));
-                }
-                let _ = Context::primary(&d0)?;
                 return Ok(Self::InklingTp1(InklingCuda::open_on_device_with_slots(
-                    model_path, d0, ctx_len, chunk, opts, n_slots,
+                    model_path, draft_path, d0, ctx_len, chunk, opts, n_slots,
                 )?));
+            }
+            if opts.load_mtp && draft_path.is_some() {
+                bail!("Inkling DFlash2 requires a single GPU");
             }
             let (r0, r1, comm) =
                 InklingCuda::open_hf_tp2(model_path, [devs[0], devs[1]], ctx_len, chunk, opts, n_slots)?;
@@ -1616,7 +1613,7 @@ impl CudaEngine {
             return Self::open_flint_from_loaded(&g, &sc, ctx_len, eff_chunk, tp_size, devices_spec);
         }
 
-        if arch == "qwen35" {
+        if matches!(arch, "qwen35" | "qwen35moe") {
             let n_draft = if opts.load_mtp { 1 } else { 0 };
             let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
             let eff_chunk = chunk.min(def_ch).max(16);
@@ -1625,7 +1622,7 @@ impl CudaEngine {
 
         if arch != "inkling2_loop" && arch != "inkling2" {
             bail!(
-                "GGUF architecture {arch:?} is not supported on CUDA (supported: inkling2_loop, inkling2, qwen4exp, flint, qwen35)"
+                "GGUF architecture {arch:?} is not supported on CUDA (supported: inkling2_loop, inkling2, qwen4exp, flint, qwen35, qwen35moe)"
             );
         }
         let dspark_g = match draft_path.filter(|_| opts.load_mtp) {
@@ -1982,7 +1979,11 @@ impl CudaEngine {
             Self::InklingTp1(_) | Self::InklingTp2(_) => format!(
                 "cuda {}, {}, kv={}",
                 self.device_summary(),
-                if self.has_mtp() { "dspark bs=8" } else { "plain m=1" },
+                match self {
+                    Self::InklingTp1(r) => r.draft_label(),
+                    Self::InklingTp2(tp) => tp.rank0.draft_label(),
+                    _ => unreachable!(),
+                },
                 if self.kv_fp8() { "fp8" } else { "bf16" }
             ),
             Self::Qwen4Tp1 { runner, n_draft } => format!(
@@ -2017,14 +2018,16 @@ impl CudaEngine {
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::Qwen35Tp1 { runner, n_draft } => format!(
-                "cuda {}, qwen35 {}, kv={}",
+                "cuda {}, {} {}, kv={}",
                 self.device_summary(),
+                if runner.full_cfg.routed.is_some() { "qwen35moe" } else { "qwen35" },
                 if runner.has_mtp && *n_draft > 0 { format!("mtp n_draft={n_draft}") } else { "plain m=1".into() },
                 if runner.kv_q8 { "q8_0" } else { "f16" }
             ),
             Self::Qwen35Tp2(tp) => format!(
-                "cuda {}, qwen35 {}, kv={}",
+                "cuda {}, {} {}, kv={}",
                 self.device_summary(),
+                if tp.rank0.full_cfg.routed.is_some() { "qwen35moe" } else { "qwen35" },
                 if tp.rank0.has_mtp && tp.n_draft > 0 { format!("mtp n_draft={}", tp.n_draft) } else { "plain m=1".into() },
                 if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
             ),
@@ -2570,6 +2573,18 @@ impl CudaEngine {
         sample: Option<(&CudaSampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, CudaSpecStats)> {
+        self.chat_stream_with_prediction(ids, max_new, sample, None, &[], sink)
+    }
+
+    pub fn chat_stream_with_prediction(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, CudaSpecStats)> {
         match self {
             Self::InklingTp1(_) | Self::InklingTp2(_) => {
                 self.reset()?;
@@ -2581,7 +2596,41 @@ impl CudaEngine {
                     && (greedy || (self.is_qwen4() && sample.is_some_and(|(sc, _)| Qwen4Cuda::can_stochastic_mtp(sc))));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
                 let suffix = &ids[hit..];
-                self.generate_stream(suffix, max_new, sample, sink)
+                let (out, mut stats) = match self {
+                    Self::FlintTp1(r) => {
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let st = r.generate_stream_with_burst(
+                            suffix,
+                            max_new,
+                            sample,
+                            prediction_tokens,
+                            shadow_views,
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        )?;
+                        (out, st)
+                    }
+                    Self::Qwen35Tp1 { runner, n_draft } if !(greedy && runner.has_mtp && *n_draft > 0) => {
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let st = runner.generate_stream_with_burst(
+                            suffix,
+                            max_new,
+                            sample,
+                            prediction_tokens,
+                            shadow_views,
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        )?;
+                        (out, st)
+                    }
+                    _ => self.generate_stream(suffix, max_new, sample, sink)?,
+                };
+                stats.cached_tokens = hit;
+                Ok((out, stats))
             }
         }
     }
