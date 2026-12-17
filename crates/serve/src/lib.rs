@@ -1506,7 +1506,9 @@ impl Engine {
             reasoning_effort.map(str::trim),
             Some("none") | Some("off") | Some("0") | Some("0.0")
         ) {
-            s.push_str("<think>\n</think>\n\n");
+            s.push_str("<think>\n\n</think>\n\n");
+        } else {
+            s.push_str("<think>\n");
         }
         s
     }

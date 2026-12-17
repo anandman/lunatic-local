@@ -17,11 +17,16 @@ fn chat_render_shape() {
          <|im_start|>user\nhi<|im_end|>\n\
          <|im_start|>assistant\nhello<|im_end|>\n\
          <|im_start|>user\nbye<|im_end|>\n\
-         <|im_start|>assistant\n"
+         <|im_start|>assistant\n<think>\n"
     );
     let s2 = Engine::render_chat(None, &[("user".into(), "hi".into())]);
     assert!(s2.starts_with("<|im_start|>user\n"));
-    assert!(s2.ends_with("<|im_start|>assistant\n"));
+    assert!(s2.ends_with("<|im_start|>assistant\n<think>\n"));
+
+    let s_off = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("none"));
+    assert!(s_off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    let s_high = Engine::render_chat_effort(None, &[("user".into(), "hi".into())], Some("high"));
+    assert!(s_high.ends_with("<|im_start|>assistant\n<think>\n"));
 }
 
 #[test]
