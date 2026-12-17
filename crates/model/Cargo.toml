@@ -21,8 +21,8 @@ image = { workspace = true, optional = true }
 libc.workspace = true
 memmap2.workspace = true
 bytemuck = "1"
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true

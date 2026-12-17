@@ -766,6 +766,14 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
 | **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
 
+### Cohere Transcribe 2.0 (Nano 0.45B & Full 2.15B) on Apple Silicon (Metal 4)
+
+Native Metal 3 / Metal 4 speech-to-text inference (`lunatic-local transcribe` and `perf_cohere_asr`) loads official HuggingFace `model.safetensors` checkpoints directly with on-the-fly quantization (`bf16`, `f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`, or `<enc>:<dec>` mixes) and zero external runtime dependencies. See the [Apple Silicon recipe & benchmarks](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-apple-silicon.md).
+
+On a base **10-core Apple M4 (16 GB UMA, `96.4 GB/s`)**:
+- **Cohere Transcribe 2.0 Nano (0.45B):** up to **164.2× real-time** (`hybrid_q4`, 25.68 s EN in 156.4 ms) and **155.7× real-time** in **`q4_1`** using **438 MiB GPU** (10/10 exact vs PyTorch FP32 in `f16`/`q8_0`, 5.96% normalized WER/CER across 10 FLEURS clips in 9 languages in `q4_1`).
+- **Cohere Transcribe 2.0 Full (2.15B):** up to **43.9× real-time** (`hybrid_q4`, 25.68 s EN in 584.8 ms) and **42.0× real-time** in **`q4_1`** using **1.44 GiB GPU** (4.30% normalized WER/CER across 10 FLEURS clips in 9 languages, matching `q8_0`).
+
 ### Flint v1.1 on a 16 GiB M4 (experimental mixed precision)
 
 The [Flint M4 recipe](recipes/flint-v1.1/flint-v1.1-m4-16gb.md) combines an `i1-IQ2_XXS` base with higher-precision dense weights from Unsloth’s `UD-IQ2_XXS`. The overlay keeps the original routed experts and adds about 2.5 GB on disk including its sidecar. These are `perf_flint` measurements with speculative decoding disabled (`LUNATIC_SUFFIX=0`), not a cross-engine comparison.

@@ -301,6 +301,26 @@ fn main() -> Result<()> {
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        Some("transcribe") => {
+            let model_dir = Path::new(positional.get(1).context("model directory required")?);
+            let wav_path = Path::new(positional.get(2).context("WAV audio path required")?);
+            let lang = flag_str("--lang");
+            let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
+            let quant = model::cohere_asr_gpu::CohereQuant::from_str(
+                &flag_str("--quant").unwrap_or_else(|| "q4_1".into()),
+            )?;
+            let max_tokens = flag("--max-tokens", 448) as usize;
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
+            let gpu = vk::Gpu::new()?;
+            let mut engine = model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, model_dir, quant)?;
+            let (text, tm) = engine.transcribe(&gpu, &pcm, lang.as_deref(), &mode, true, max_tokens)?;
+            eprintln!(
+                "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks {:.0}t/s)",
+                tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens, tm.dec_tok_s()
+            );
+            println!("{text}");
+        }
         _ => usage(),
     }
     Ok(())
