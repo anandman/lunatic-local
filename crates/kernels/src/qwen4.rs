@@ -915,6 +915,40 @@ pub fn pipe_q4_gdn(
     }
 }
 
+/// Q8_0 GEMV pipeline with compile-time specialization for token batch `m`,
+/// single-row (`one_row`), and dual-row (`two_rows`) reduction strategies.
+pub fn pipe_q8_m_opt_rows(
+    gpu: &Gpu,
+    m: u32,
+    one_row: bool,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
+    let two = (!one_row && two_rows) as u32;
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(
+            crate::inkling::GEMV_Q8_SPV,
+            &[codes, params, q8, sa, out],
+            12,
+            256,
+            &[(0, m), (1, one_row as u32), (2, two)],
+            32,
+        )
+    } else {
+        gpu.new_pipe(
+            crate::inkling::GEMV_Q8_SPV,
+            &[codes, params, q8, sa, out],
+            12,
+            256,
+            &[(0, m), (1, one_row as u32), (2, two)],
+        )
+    }
+}
+
 pub fn pipe_q8_m_opt(
     gpu: &Gpu,
     m: u32,
@@ -925,24 +959,7 @@ pub fn pipe_q8_m_opt(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
-        gpu.new_pipe_sg(
-            crate::inkling::GEMV_Q8_SPV,
-            &[codes, params, q8, sa, out],
-            12,
-            256,
-            &[(0, m), (1, one_row as u32)],
-            32,
-        )
-    } else {
-        gpu.new_pipe(
-            crate::inkling::GEMV_Q8_SPV,
-            &[codes, params, q8, sa, out],
-            12,
-            256,
-            &[(0, m), (1, one_row as u32)],
-        )
-    }
+    pipe_q8_m_opt_rows(gpu, m, one_row, false, codes, params, q8, sa, out)
 }
 
 #[allow(clippy::too_many_arguments)]
