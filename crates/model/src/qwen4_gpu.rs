@@ -3596,7 +3596,8 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, rem.min(chunk_cap));
+            let cap_here = self.prefill.as_ref().map_or(chunk_cap, |pf| pf.dense_chunk_cap(pos, chunk_cap));
+            let chunk_n = safe_idx_ring_chunk(pos, rem.min(cap_here));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -3628,7 +3629,8 @@ impl Qwen4Gpu {
                 if is_middle_chunk {
                     let next_off = off + chunk_n;
                     let next_rem = prompt.len() - next_off;
-                    let next_n = next_rem.min(chunk_cap);
+                    let next_cap = self.prefill.as_ref().map_or(chunk_cap, |pf| pf.dense_chunk_cap(pos + chunk_n, chunk_cap));
+                    let next_n = next_rem.min(next_cap);
                     let next_slice = &prompt[next_off..next_off + next_n];
                     let mut pf_hist: Vec<u32> = tmp_hist[tmp_hist.len().saturating_sub(2)..].to_vec();
                     let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
@@ -3935,7 +3937,8 @@ impl Qwen4Gpu {
             if self.is_cancelled() {
                 bail!("generation cancelled during multimodal prefill");
             }
-            let chunk_n = safe_idx_ring_chunk(pos, (total - pos).min(chunk_cap));
+            let cap_here = self.prefill.as_ref().map_or(chunk_cap, |pf| pf.dense_chunk_cap(pos, chunk_cap));
+            let chunk_n = safe_idx_ring_chunk(pos, (total - pos).min(cap_here));
             let mut res_in = vec![0.0f32; chunk_n * hc_dim];
             for mi in 0..chunk_n {
                 let emb_sl = &all_embs[(pos + mi) * e..(pos + mi + 1) * e];

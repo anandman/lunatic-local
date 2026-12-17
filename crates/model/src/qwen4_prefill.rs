@@ -32,6 +32,16 @@ pub fn pf_ncap() -> usize {
 /// `i_idx_raw` ring onto unpooled `(pos & 3)` tail tokens before Pass 1 pools block `pos >> 2`.
 /// At `QWEN4_PF_NCAP=4096` and `pos % 4 != 0`, chunk 0 runs `4096 - (pos & 3)` (`4093..=4095`),
 /// aligning all subsequent chunks to `pos % 4 == 0` (`4096`).
+const PF_DENSE_PAIRS_DEFAULT: usize = 16 << 20;
+
+fn dense_pairs_budget() -> usize {
+    std::env::var("QWEN4_PF_DENSE_PAIRS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v >= 1 << 16)
+        .unwrap_or(PF_DENSE_PAIRS_DEFAULT)
+}
+
 pub fn safe_idx_ring_chunk(pos: usize, want: usize) -> usize {
     want.min(IDX_RAW_RING - (pos & 3))
 }
@@ -826,6 +836,26 @@ impl Qwen4Prefill {
             }
         }
         self.n_cap
+    }
+
+    /// Cap a chunk starting at `pos0` so one submitted job stays inside the GPU
+    /// watchdog. Only the dense path needs it: sparse QSA attends a fixed top-k, but
+    /// dense FA2 work grows as `n * (pos0 + n)`. On RDNA3.5 (gfx1151, RADV), where
+    /// `allow_sparse` is false, a 2046-token chunk at pos 20480 (~44M query-key pairs)
+    /// ran past the amdgpu compute-ring timeout and lost the device; 1686 tokens there
+    /// (~36M) completed. The default budget keeps a >2x margin below that.
+    /// `QWEN4_PF_DENSE_PAIRS` overrides it.
+    pub(crate) fn dense_chunk_cap(&self, pos0: usize, want: usize) -> usize {
+        if self.allow_sparse {
+            return want;
+        }
+        let budget = dense_pairs_budget();
+        if want.saturating_mul(pos0 + want) <= budget {
+            return want;
+        }
+        let p = pos0 as f64;
+        let n = ((p * p + 4.0 * budget as f64).sqrt() - p) / 2.0;
+        ((n as usize) / 64 * 64).max(64).min(want)
     }
 
     pub(crate) fn can_skip_last_tail(&self) -> bool {
