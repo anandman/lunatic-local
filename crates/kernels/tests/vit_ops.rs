@@ -165,7 +165,8 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
 
     // 3. Hardware XMX Bidirectional FlashAttention-2 (`vit_fa_xmx.comp`) vs CPU f64 oracle!
     // Tests BOTH D=72 (Qwen3VL, non-multiple of 16!) and D=64 (Inkling2v) with non-multiple N=77!
-    if gpu.coopmat.supported {
+    // Intel XMX shape only (8x16x16, SIMD16); other devices use op 2 above.
+    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
         for &(nh, dh) in &[(4usize, 72usize), (4usize, 64usize)] {
             let n = 77usize;
             let scale = (dh as f32).sqrt().recip();

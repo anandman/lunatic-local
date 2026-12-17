@@ -124,6 +124,15 @@ pub enum InputSegment<'a> {
     Image(&'a EncodedImage),
 }
 
+/// `vit_fa_xmx` is written for Intel XMX: 8x16x16 f16 cooperative-matrix tiles
+/// and SIMD16 subgroups (Metal's simdgroup path also reports `f16_m == 8`).
+/// Other cooperative-matrix devices -- RDNA3 Wave32 WMMA reports 16x16x16 --
+/// must use the scalar bidirectional attention op, or the shader runs outside
+/// any shape the driver supports and the encoder emits garbage.
+fn use_vit_fa_xmx(gpu: &Gpu) -> bool {
+    gpu.coopmat.supported && gpu.coopmat.f16_m == 8
+}
+
 fn read_f32_tensor(g: &Gguf, name: &str) -> Result<Vec<f32>> {
     let t = g.tensors.iter().find(|t| t.name == name).with_context(|| format!("mmproj missing {name}"))?;
     let ne: usize = t.dims.iter().product::<u64>() as usize;
@@ -362,7 +371,7 @@ impl VisionEncoder {
 
         let p_attn = push_p(
             &mut pipes,
-            if gpu.coopmat.supported {
+            if use_vit_fa_xmx(gpu) {
                 pipe_vit_fa_xmx(gpu, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16])?
             } else {
                 pipe_vit_op(gpu, VIT_OP_ATTN_BIDIR_F16, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?
@@ -582,7 +591,7 @@ impl VisionEncoder {
                 }
             }
             add2(&mut pushes, &mut meta, lyr.p_rope, q4_op_push(VIT_OP_BIAS_ROPE_QKV, n32, nh, dh, e, u32::from(is_inkling), self.cfg.rope_base, 0.0), nh, n32, true);
-            let attn_gx = if gpu.coopmat.supported { n32.div_ceil(64) } else { n32.div_ceil(8) };
+            let attn_gx = if use_vit_fa_xmx(gpu) { n32.div_ceil(64) } else { n32.div_ceil(8) };
             add2(&mut pushes, &mut meta, self.p_attn, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, 0, 0, attn_scale, 0.0), attn_gx, nh, true);
             add_mm(&mut pushes, &mut meta, lyr.pi_o, e, n32, e, true);
             add2(&mut pushes, &mut meta, lyr.p_post_attn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 0, eps, 0.0), 1, n32, true);
