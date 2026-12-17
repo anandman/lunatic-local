@@ -307,17 +307,26 @@ fn main() -> Result<()> {
             let wav_path = Path::new(positional.get(2).context("WAV audio path required")?);
             let lang = flag_str("--lang");
             let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
-            let quant = model::cohere_asr_gpu::CohereQuant::from_str(
-                &flag_str("--quant").unwrap_or_else(|| "q4_1".into()),
-            )?;
+            let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
             let max_tokens = flag("--max-tokens", 448) as usize;
             let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
             let gpu = vk::Gpu::new()?;
-            let mut engine = model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, model_dir, quant)?;
-            let (text, tm) = engine.transcribe(&gpu, &pcm, lang.as_deref(), &mode, true, max_tokens)?;
+            let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
+                .with_context(|| format!("read {}/config.json", model_dir.display()))?;
+            let (text, tm) = if cfg_txt.contains("\"cohere_asr_v2\"") {
+                let quant = model::cohere_asr_gpu::CohereQuant::from_str(&quant_s)?;
+                let mut engine = model::cohere_asr_gpu::CohereAsrGpu::load(&gpu, model_dir, quant)?;
+                engine.transcribe(&gpu, &pcm, lang.as_deref(), &mode, true, max_tokens)?
+            } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
+                let fmt = model::cohere_asr_gpu::WeightFmt::from_str(&quant_s)?;
+                let mut engine = model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, model_dir, fmt)?;
+                engine.transcribe(&gpu, &pcm, lang.as_deref())?
+            } else {
+                anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
+            };
             eprintln!(
-                "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks {:.0}t/s)",
-                tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens, tm.dec_tok_s()
+                "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
             );
             println!("{text}");
         }

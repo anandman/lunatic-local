@@ -247,8 +247,17 @@ impl MelFrontend {
         Self { window_padded, mel_fb, mel_ranges, tw_re, tw_im, bit_rev }
     }
 
+    /// Compute raw (unnormalized) log-mel spectrogram `[n_frames, 128]` (used by streaming models like Nemotron 3.5 ASR).
+    pub fn extract_raw(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        self.extract_impl(pcm, false)
+    }
+
     /// Compute normalized log-mel spectrogram `[n_frames, 128]` (row-major, `n_frames = pcm.len() / 160`).
     pub fn extract(&self, pcm: &[f32]) -> (Vec<f32>, usize) {
+        self.extract_impl(pcm, true)
+    }
+
+    fn extract_impl(&self, pcm: &[f32], normalize: bool) -> (Vec<f32>, usize) {
         let n_samples = pcm.len();
         if n_samples == 0 {
             return (Vec::new(), 0);
@@ -335,6 +344,9 @@ impl MelFrontend {
             }
         });
 
+        if !normalize {
+            return (mel, n_frames);
+        }
         // Per-mel-bin normalization over valid frames `0..n_frames` (unbiased variance: / (n_frames - 1))
         let denom_var = (n_frames.saturating_sub(1)).max(1) as f64;
         for m in 0..N_MELS {

@@ -8,6 +8,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod cohere_asr;
+#[cfg(target_os = "macos")]
+pub mod nemotron_asr;
 pub mod elementwise;
 pub mod flint;
 pub mod inkling;
