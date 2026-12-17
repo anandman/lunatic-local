@@ -4,6 +4,12 @@ use kernels::qwen4::q4_op_push;
 use kernels::vision::*;
 use vk::{Gpu, Item};
 
+/// `f32::max` ignores NaN, so a kernel that writes NaN everywhere would score zero
+/// error and pass. This keeps a NaN.
+fn nan_max(acc: f32, e: f32) -> f32 {
+    if acc.is_nan() || e.is_nan() { f32::NAN } else { acc.max(e) }
+}
+
 #[test]
 fn vit_ops_qwen3vl_and_inkling2v_parity() {
     let gpu = match Gpu::new() {
@@ -86,7 +92,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                 for i in 0..d {
                     let exp_v: f32 = (0..n).map(|kt| ((scores[kt] - mx).exp() / sum) * v_ref[(hi * n + kt) * d + i]).sum();
                     let got_v = half::f16::from_bits(got_u16[qt * e + hi * d + i]).to_f32();
-                    max_err = max_err.max((got_v - exp_v).abs());
+                    max_err = nan_max(max_err, (got_v - exp_v).abs());
                 }
             }
         }
@@ -139,7 +145,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
             for i in 0..e {
                 let ref_y = (h_ref[tok * e + i] - mean) * inv * lnw[i] + lnb[i];
                 let got_y = half::f16::from_bits(got_xn[tok * e + i]).to_f32();
-                max_ln_err = max_ln_err.max((ref_y - got_y).abs());
+                max_ln_err = nan_max(max_ln_err, (ref_y - got_y).abs());
             }
         }
         let mut max_mrg_err = 0.0f32;
@@ -153,7 +159,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                         for i in 0..e {
                             let ref_v = h_ref[st * e + i];
                             let got_v = half::f16::from_bits(got_mrg[ot * 4 * e + sub_i * e + i]).to_f32();
-                            max_mrg_err = max_mrg_err.max((ref_v - got_v).abs());
+                            max_mrg_err = nan_max(max_mrg_err, (ref_v - got_v).abs());
                         }
                     }
                 }
@@ -210,7 +216,7 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
                             acc += (scores[ki] / denom) * v[(h * n + ki) * dh + j] as f64;
                         }
                         let got = half::f16::from_bits(got_u16[(qi * nh + h) * dh + j]).to_f32();
-                        max_err = max_err.max((acc as f32 - got).abs());
+                        max_err = nan_max(max_err, (acc as f32 - got).abs());
                     }
                 }
             }
